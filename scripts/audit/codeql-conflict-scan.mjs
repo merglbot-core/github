@@ -58,6 +58,7 @@ function findRuby() {
 }
 const onlyOrgs = [];
 let scopeFile, isolatedOutput, wantJson, quiet, ruby, destination, isolatedGhConfig;
+let argumentsValidated = false;
 
 function readArguments(args) {
   wantJson = args.includes('--json');
@@ -145,8 +146,11 @@ function assertIsolatedPath(target, scheduled) {
   const requested = target.toLowerCase();
   for (const directory of [scheduled, scheduledReference(scheduled)]) {
     if (requested === directory.toLowerCase() || REPORT_FILES.some(file => {
-      const reserved = join(directory, file).toLowerCase();
-      return requested === reserved || requested.startsWith(reserved + sep);
+      const entry = join(directory, file);
+      const reserved = entry.toLowerCase();
+      // A reserved symlink makes the scheduled publication path unverifiable,
+      // including when its target does not exist yet.
+      return requested === reserved || requested.startsWith(reserved + sep) || outputStat(entry)?.isSymbolicLink();
     })) throw new Error('output_must_be_isolated');
   }
 }
@@ -247,6 +251,7 @@ function outputDirectory({ create = false } = {}) {
 
 function initialize() {
   readArguments(process.argv.slice(2));
+  argumentsValidated = true;
   checkReportDescriptor(1, 'stdout');
   checkReportDescriptor(2, 'stderr');
   ruby = findRuby();
@@ -644,6 +649,8 @@ function checkReportDescriptor(fd, name) {
 
 function safeStderr() {
   try {
+    // Argument parsing may have stopped before discovering the output path.
+    if (!argumentsValidated && fstatSync(2, { bigint: true }).isFile()) return false;
     checkReportDescriptor(2, 'stderr');
     return true;
   } catch {

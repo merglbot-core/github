@@ -313,9 +313,9 @@ module ReportPublication
     history.seek(offset)
     appended = history.read(size - offset)
     if latest == record.fetch('old_latest')
-      # The durable latest records the committed boundary independently
-      # of the journal. With no previous report, only offset zero can be valid.
-      verify_alignment(history, offset, require_offset: true)
+      # A legacy latest without an offset can corroborate an intact history
+      # tail. Truncation always requires a recorded boundary.
+      verify_alignment(history, offset, require_offset: version == 2 || size > offset)
       # A missing stage may be discarded when the committed history is intact
       # and no bytes need to be removed.
       verify_staged_report(record, offset + row.bytesize, row) if size > offset || checked_stat(LATEST_STAGE)

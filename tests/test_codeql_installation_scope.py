@@ -197,7 +197,8 @@ else:
         gh.chmod(0o755)
 
     def run_scanner(self, *, token=True, fixture_mode=None, org="merglbot-core", large_report=False,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, quiet=True, json_report=True, preload=None):
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, quiet=True, json_report=True,
+                    preload=None, leading_args=()):
         scope = json.loads(self.scope.read_text())
         scope["organization"] = org
         if fixture_mode in ("partial", "partial_conflict", "malformed_second"):
@@ -218,7 +219,7 @@ else:
         args = ["node"]
         if preload is not None:
             args.extend(["--require", str(preload)])
-        args.extend([str(SCRIPT), "--installation-scope", str(self.scope), "--output-dir", str(self.output)])
+        args.extend([str(SCRIPT), *leading_args, "--installation-scope", str(self.scope), "--output-dir", str(self.output)])
         if json_report:
             args.append("--json")
         if quiet:
@@ -763,6 +764,48 @@ end)
                          ["legacy", "retried"])
         self.assertEqual(json.loads(latest.read_bytes())["history_end_offset"], str(history.stat().st_size))
 
+    def test_legacy_version_one_recovery_without_boundary_only_recovers_intact_history(self):
+        preload = self.root / "stop-after-journal.rb"
+        preload.write_text("""
+File.singleton_class.prepend(Module.new do
+  def rename(before, after)
+    super
+    Process.kill('KILL', Process.pid) if after == '.report-journal'
+  end
+end)
+""")
+        for append_started in (False, True):
+            with self.subTest(append_started=append_started):
+                out = self.root / str(append_started)
+                out.mkdir()
+                latest, history, journal = (out / name for name in (
+                    "latest.json", "history.jsonl", ".report-journal"))
+                self.assertEqual(self.publish_fixture(out, "legacy").returncode, 0)
+                interrupted = self.publish_fixture(out, "interrupted", preload)
+                self.assertEqual(interrupted.returncode, -9, interrupted.stderr)
+                legacy = json.loads(latest.read_bytes())
+                legacy.pop("history_end_offset")
+                latest.write_text(json.dumps(legacy))
+                record = json.loads(journal.read_bytes())
+                record["version"] = 1
+                record.pop("prefix_sha256")
+                journal.write_text(json.dumps(record))
+                if append_started:
+                    with history.open("a") as file:
+                        file.write(record["row"][:1])
+                before = history.read_bytes()
+
+                retried = self.publish_fixture(out, "retried")
+                if append_started:
+                    self.assertEqual(retried.returncode, 1, retried.stderr)
+                    self.assertEqual(history.read_bytes(), before)
+                    self.assertTrue(journal.exists())
+                else:
+                    self.assertEqual(retried.returncode, 0, retried.stderr)
+                    self.assertTrue(history.read_bytes().startswith(before))
+                    self.assertEqual(json.loads(latest.read_bytes())["at"], "retried")
+                    self.assertFalse(journal.exists())
+
     def test_recovery_can_discard_missing_stage_before_append(self):
         out = self.root / "publisher"
         out.mkdir()
@@ -1066,6 +1109,24 @@ require('node:module').syncBuiltinESMExports();
                     self.assertIn("report_stdout_alias", refused.stderr)
                 self.assertEqual([path.read_bytes() for path in reports], before)
                 self.assertEqual(self.calls_made(), calls_before)
+
+    def test_malformed_arguments_do_not_write_diagnostic_to_regular_stderr(self):
+        preload = self.root / "stderr-is-file.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const fstat = fs.fstatSync;
+fs.fstatSync = (fd, options) => {
+  return fd === 2 ? { isFile: () => true } : fstat(fd, options);
+};
+require('node:module').syncBuiltinESMExports();
+""")
+        invalid = ("--unknown-option",)
+        pipe = self.run_scanner(leading_args=invalid)
+        self.assertEqual(pipe.returncode, 1)
+        self.assertIn("invalid_arguments", pipe.stderr)
+        regular_file = self.run_scanner(leading_args=invalid, preload=preload)
+        self.assertEqual((regular_file.returncode, regular_file.stdout, regular_file.stderr), (1, "", ""))
+        self.assertEqual(self.calls_made(), [])
 
     def test_regular_stdout_file_retries_short_writes_and_fails_on_no_progress(self):
         for blocked in (False, True):
@@ -1492,6 +1553,28 @@ require('node:module').syncBuiltinESMExports();
                     self.assertEqual(refused.returncode, 1, refused.stderr)
                     self.assertIn("output_must_be_isolated", refused.stderr)
                     self.assertFalse(scheduled.exists())
+        self.assertEqual(self.calls_made(), [])
+
+    def test_canary_refuses_unverifiable_reserved_schedule_entry(self):
+        scheduled = self.root.resolve() / ".merglbot" / "codeql-conflict"
+        scheduled.mkdir(parents=True)
+        entry = scheduled / "latest.json"
+        preload = self.root / "scheduled-entry.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const lstat = fs.lstatSync;
+fs.lstatSync = (path, ...args) => path === ENTRY ? { isSymbolicLink: () => true } : lstat(path, ...args);
+require('node:module').syncBuiltinESMExports();
+""".replace("ENTRY", json.dumps(str(entry))))
+        for exists in (False, True):
+            with self.subTest(entry_exists=exists):
+                if exists:
+                    entry.write_text("previous")
+                refused = self.run_scanner(preload=preload)
+                self.assertEqual(refused.returncode, 1, refused.stderr)
+                self.assertIn("output_must_be_isolated", refused.stderr)
+                self.assertFalse(self.output.exists())
+        self.assertEqual(entry.read_text(), "previous")
         self.assertEqual(self.calls_made(), [])
 
     def test_symlinked_output_file_cannot_replace_scheduled_report(self):
