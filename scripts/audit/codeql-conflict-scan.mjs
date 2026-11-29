@@ -22,7 +22,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, mkdtempSync, chmodSync, rmSync, lstatSync, realpathSync,
-  accessSync, closeSync, constants, fstatSync, fsyncSync, openSync, writeSync } from 'node:fs';
+  accessSync, closeSync, constants, fstatSync, fsyncSync, openSync, statSync, writeSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { delimiter, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
@@ -56,39 +56,40 @@ function findRuby() {
   }
   throw new Error('ruby_interpreter_unavailable');
 }
-const ruby = findRuby();
-
-const args = process.argv.slice(2);
-const wantJson = args.includes('--json');
-const quiet = args.includes('--quiet');
 const onlyOrgs = [];
-let scopeFile, isolatedOutput;
-for (let i = 0; i < args.length; i++) {
-  const arg = args[i];
-  if (arg === '--json' || arg === '--quiet') continue;
-  if (!['--org', '--installation-scope', '--output-dir'].includes(arg)
-      || !args[i + 1] || args[i + 1].startsWith('--')) {
+let scopeFile, isolatedOutput, wantJson, quiet, ruby, destination, isolatedGhConfig;
+
+function readArguments(args) {
+  wantJson = args.includes('--json');
+  quiet = args.includes('--quiet');
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--json' || arg === '--quiet') continue;
+    if (!['--org', '--installation-scope', '--output-dir'].includes(arg)
+        || !args[i + 1] || args[i + 1].startsWith('--')) {
+      throw new Error('invalid_arguments');
+    }
+    const value = args[++i];
+    if (arg === '--org') onlyOrgs.push(value.toLowerCase());
+    if (arg === '--installation-scope') {
+      if (scopeFile) throw new Error('invalid_arguments');
+      scopeFile = value;
+    }
+    if (arg === '--output-dir') {
+      if (isolatedOutput) throw new Error('invalid_arguments');
+      isolatedOutput = resolve(value);
+    }
+  }
+  if (Boolean(scopeFile) !== Boolean(isolatedOutput) || scopeFile && onlyOrgs.length) {
     throw new Error('invalid_arguments');
   }
-  const value = args[++i];
-  if (arg === '--org') onlyOrgs.push(value.toLowerCase());
-  if (arg === '--installation-scope') {
-    if (scopeFile) throw new Error('invalid_arguments');
-    scopeFile = value;
-  }
-  if (arg === '--output-dir') {
-    if (isolatedOutput) throw new Error('invalid_arguments');
-    isolatedOutput = value;
-  }
-}
-if (Boolean(scopeFile) !== Boolean(isolatedOutput) || scopeFile && onlyOrgs.length) {
-  throw new Error('invalid_arguments');
 }
 const HOME_DIR = resolve(homedir());
 const SCHEDULED_DIR = join(HOME_DIR, '.merglbot', 'codeql-conflict');
-const OUT_DIR = isolatedOutput ? resolve(isolatedOutput) : SCHEDULED_DIR;
 const LATEST = 'latest.json';
 const HISTORY = 'history.jsonl';
+// Keep these basenames in sync with the Ruby publication helper.
+const REPORT_FILES = [LATEST, HISTORY, '.report.lock', '.report-journal', '.report-journal.pending', '.report-latest.pending'];
 const OUTPUT_DRAIN_MS = 4000;
 const OUTPUT_UID = BigInt(process.geteuid());
 
@@ -118,6 +119,36 @@ function localPath(path) {
     }
   }
   return path;
+}
+
+function referencedStat(path) {
+  try {
+    return statSync(path, { bigint: true, throwIfNoEntry: false });
+  } catch (error) {
+    if (error.code !== 'ENOTDIR') throw error;
+    return undefined;
+  }
+}
+
+function scheduledReference(path) {
+  try {
+    return realpathSync(path);
+  } catch (error) {
+    // Resolve an existing parent even when this installation has no report yet.
+    const parent = dirname(path);
+    if (error.code !== 'ENOENT' || parent === path || outputStat(path)) throw error;
+    return join(scheduledReference(parent), parse(path).base);
+  }
+}
+
+function assertIsolatedPath(target, scheduled) {
+  const requested = target.toLowerCase();
+  for (const directory of [scheduled, scheduledReference(scheduled)]) {
+    if (requested === directory.toLowerCase() || REPORT_FILES.some(file => {
+      const reserved = join(directory, file).toLowerCase();
+      return requested === reserved || requested.startsWith(reserved + sep);
+    })) throw new Error('output_must_be_isolated');
+  }
 }
 
 function checkOutputAcl(paths) {
@@ -162,9 +193,9 @@ function syncOutputParent(parent, parentStat, createdChild) {
 }
 
 function outputDirectory({ create = false } = {}) {
-  const target = localPath(OUT_DIR);
+  const target = localPath(isolatedOutput || SCHEDULED_DIR);
   const scheduledPath = localPath(SCHEDULED_DIR);
-  if (isolatedOutput && target === scheduledPath) throw new Error('output_must_be_isolated');
+  if (isolatedOutput) assertIsolatedPath(target, scheduledPath);
 
   let path = parse(target).root;
   let stat = outputStat(path);
@@ -195,7 +226,7 @@ function outputDirectory({ create = false } = {}) {
       throw new Error('unsafe_report_ancestor');
     }
   }
-  if (isolatedOutput && sameInode(stat, outputStat(scheduledPath))) {
+  if (isolatedOutput && sameInode(stat, referencedStat(scheduledPath))) {
     throw new Error('output_must_be_isolated');
   }
   if (create) {
@@ -214,12 +245,18 @@ function outputDirectory({ create = false } = {}) {
   return { path, stat };
 }
 
-const destination = outputDirectory({ create: true });
-// Bind a relative TMPDIR to the invocation directory before publication changes cwd.
-const isolatedGhConfig = scopeFile ? mkdtempSync(join(resolve(tmpdir()), 'merglbot-codeql-gh-')) : null;
-if (isolatedGhConfig) {
-  chmodSync(isolatedGhConfig, 0o700);
-  process.on('exit', () => rmSync(isolatedGhConfig, { recursive: true, force: true }));
+function initialize() {
+  readArguments(process.argv.slice(2));
+  checkReportDescriptor(1, 'stdout');
+  checkReportDescriptor(2, 'stderr');
+  ruby = findRuby();
+  destination = outputDirectory({ create: true });
+  if (scopeFile) {
+    // Bind a relative TMPDIR to the invocation directory before publication changes cwd.
+    isolatedGhConfig = mkdtempSync(join(resolve(tmpdir()), 'merglbot-codeql-gh-'));
+    chmodSync(isolatedGhConfig, 0o700);
+    process.on('exit', () => rmSync(isolatedGhConfig, { recursive: true, force: true }));
+  }
 }
 
 function readInstallationScope(file) {
@@ -368,7 +405,9 @@ function ghJson(path, { paginate = false } = {}) {
   if (paginate) return parsed.flat();
   return parsed;
 }
-function log(msg) { if (!quiet) process.stderr.write(msg + '\n'); }
+function log(msg) {
+  if (!quiet && safeStderr()) process.stderr.write(msg + '\n');
+}
 function safeFailure(error) {
   const detail = String(error.stderr || error.message || error);
   if (/HTTP 404/.test(detail)) return 'not_found';
@@ -590,19 +629,39 @@ function assertDestination() {
   }
 }
 
-function checkedStdout() {
-  const stdout = fstatSync(1, { bigint: true });
-  if (stdout.isFile() && [LATEST, HISTORY].some(file => sameInode(stdout, outputStat(join(destination.path, file))))) {
-    throw new Error('report_stdout_alias');
+function checkReportDescriptor(fd, name) {
+  const stream = fstatSync(fd, { bigint: true });
+  if (stream.isFile()) {
+    const directories = isolatedOutput ? [SCHEDULED_DIR, isolatedOutput] : [SCHEDULED_DIR];
+    for (const directory of directories) {
+      if (REPORT_FILES.some(file => sameInode(stream, referencedStat(join(directory, file))))) {
+        throw new Error(`report_${name}_alias`);
+      }
+    }
   }
-  return stdout;
+  return stream;
+}
+
+function safeStderr() {
+  try {
+    checkReportDescriptor(2, 'stderr');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function failureDiagnostic(error) {
+  const category = /^[a-z_]+$/.test(error.message) ? error.message : 'report_publication_failed';
+  return `codeql-conflict-scan: ${category}\n`;
 }
 
 function publishReport(json) {
   // Relative writes remain bound to this directory even if its name changes.
   process.chdir(destination.path);
   assertDestination();
-  checkedStdout();
+  checkReportDescriptor(1, 'stdout');
+  checkReportDescriptor(2, 'stderr');
   let offset;
   try {
     offset = execFileSync(ruby, [probeScript, 'publish', destination.path,
@@ -643,42 +702,55 @@ async function finishOutput(stdout, stderr = '') {
   const writeStdout = () => {
     if (!stdout) return true;
     try {
-      return checkedStdout().isFile() ? writeReportFile(1, stdout) : write(process.stdout, stdout);
+      return checkReportDescriptor(1, 'stdout').isFile() ? writeReportFile(1, stdout) : write(process.stdout, stdout);
     } catch {
       return false;
     }
   };
   try {
-    const [stdoutDelivered] = await Promise.all([writeStdout(), write(process.stderr, stderr)]);
+    const [stdoutDelivered] = await Promise.all([
+      writeStdout(),
+      safeStderr() ? write(process.stderr, stderr) : true,
+    ]);
     if (!stdoutDelivered) process.exitCode = 1;
   } finally {
     clearTimeout(deadline);
   }
 }
 
-try {
-  process.exitCode = collect();
-} catch {
-  report.status = report.conflicts.length ? 'CONFLICT_PARTIAL' : 'ERROR';
-  const incomplete = new Set(report.unswept);
-  for (const [scope, orgRow] of pendingScopes) {
-    if (incomplete.has(scope)) continue;
-    incomplete.add(scope);
-    if (orgRow) orgRow.unswept++;
+async function run() {
+  try {
+    initialize();
+  } catch (error) {
+    process.exitCode = 1;
+    await finishOutput('', failureDiagnostic(error));
+    return;
   }
-  report.unswept = [...incomplete];
-  report.errors.push('collection stopped before all repositories could be verified');
-  process.exitCode = 1;
+
+  try {
+    process.exitCode = collect();
+  } catch {
+    report.status = report.conflicts.length ? 'CONFLICT_PARTIAL' : 'ERROR';
+    const incomplete = new Set(report.unswept);
+    for (const [scope, orgRow] of pendingScopes) {
+      if (incomplete.has(scope)) continue;
+      incomplete.add(scope);
+      if (orgRow) orgRow.unswept++;
+    }
+    report.unswept = [...incomplete];
+    report.errors.push('collection stopped before all repositories could be verified');
+    process.exitCode = 1;
+  }
+  report.finished_at = new Date().toISOString();
+  let stdout = '', stderr = '';
+  try {
+    report.history_end_offset = publishReport(JSON.stringify(report));
+    stdout = wantJson ? JSON.stringify(report) + '\n'
+      : `codeql-conflict-scan ${report.status}: swept ${report.repos_swept}/${report.repos_active} active repos in ${Object.keys(report.orgs).length} orgs; default-setup=${report.default_setup_configured} advanced=${report.advanced_workflow} conflicts=${report.conflicts.length} unswept=${report.unswept.length} unreadable=${report.unreadable.length}\n`;
+  } catch (error) {
+    process.exitCode = 1;
+    stderr = failureDiagnostic(error);
+  }
+  await finishOutput(stdout, stderr);
 }
-report.finished_at = new Date().toISOString();
-let stdout = '', stderr = '';
-try {
-  report.history_end_offset = publishReport(JSON.stringify(report));
-  stdout = wantJson ? JSON.stringify(report) + '\n'
-    : `codeql-conflict-scan ${report.status}: swept ${report.repos_swept}/${report.repos_active} active repos in ${Object.keys(report.orgs).length} orgs; default-setup=${report.default_setup_configured} advanced=${report.advanced_workflow} conflicts=${report.conflicts.length} unswept=${report.unswept.length} unreadable=${report.unreadable.length}\n`;
-} catch (error) {
-  process.exitCode = 1;
-  const category = /^[a-z_]+$/.test(error.message) ? error.message : 'report_publication_failed';
-  stderr = `codeql-conflict-scan: ${category}\n`;
-}
-await finishOutput(stdout, stderr);
+await run();

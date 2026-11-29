@@ -1041,24 +1041,31 @@ end)
         self.assertEqual(json.loads(result.stdout), expected)
         self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 1)
 
-    def test_report_stdout_identity_must_differ_from_history(self):
+    def test_output_stream_identities_must_differ_from_history(self):
         initial = self.run_scanner()
         self.assertEqual(initial.returncode, 0, initial.stderr)
         reports = (self.output / "latest.json", self.output / "history.jsonl")
         before = [path.read_bytes() for path in reports]
-        preload = self.root / "stdout-identity.cjs"
-        preload.write_text("""
+        calls_before = self.calls_made()
+        preload = self.root / "stream-identity.cjs"
+        for descriptors in ([1], [2], [1, 2]):
+            with self.subTest(descriptors=descriptors):
+                preload.write_text("""
 const fs = require('node:fs');
 const fstat = fs.fstatSync;
 fs.fstatSync = (fd, options) => {
-  return fd === 1 ? fs.statSync(HISTORY, options) : fstat(fd, options);
+  return ALIASES.includes(fd) ? fs.statSync(HISTORY, options) : fstat(fd, options);
 };
 require('node:module').syncBuiltinESMExports();
-""".replace("HISTORY", json.dumps(str(reports[1]))))
-        refused = self.run_scanner(preload=preload)
-        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-        self.assertIn("report_stdout_alias", refused.stderr)
-        self.assertEqual([path.read_bytes() for path in reports], before)
+""".replace("HISTORY", json.dumps(str(reports[1]))).replace("ALIASES", json.dumps(descriptors)))
+                refused = self.run_scanner(preload=preload, quiet=False)
+                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                if 2 in descriptors:
+                    self.assertEqual(refused.stderr, "")
+                else:
+                    self.assertIn("report_stdout_alias", refused.stderr)
+                self.assertEqual([path.read_bytes() for path in reports], before)
+                self.assertEqual(self.calls_made(), calls_before)
 
     def test_regular_stdout_file_retries_short_writes_and_fails_on_no_progress(self):
         for blocked in (False, True):
@@ -1455,6 +1462,36 @@ process.stderr.write = (chunk, ...args) => {
         result = self.run_scanner()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((scheduled / 'latest.json').read_text(), 'sentinel')
+        self.assertEqual(self.calls_made(), [])
+
+    def test_canary_refuses_resolved_scheduled_destination(self):
+        self.output.mkdir()
+        target = self.output.resolve()
+        scheduled = target.parent / ".merglbot" / "codeql-conflict"
+        preload = self.root / "scheduled-reference.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const realpath = fs.realpathSync;
+fs.realpathSync = (path, ...args) => path === SCHEDULED ? TARGET : realpath(path, ...args);
+require('node:module').syncBuiltinESMExports();
+""".replace("SCHEDULED", json.dumps(str(scheduled))).replace("TARGET", json.dumps(str(target))))
+        refused = self.run_scanner(preload=preload)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("output_must_be_isolated", refused.stderr)
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertEqual(self.calls_made(), [])
+
+    def test_canary_refuses_reserved_scheduled_paths_before_mkdir(self):
+        scheduled = self.root / ".merglbot" / "codeql-conflict"
+        for name in ("latest.json", "history.jsonl", ".report.lock", ".report-journal",
+                     ".report-journal.pending", ".report-latest.pending"):
+            for output in (scheduled / name, scheduled / name / "nested"):
+                with self.subTest(output=output):
+                    self.output = output
+                    refused = self.run_scanner()
+                    self.assertEqual(refused.returncode, 1, refused.stderr)
+                    self.assertIn("output_must_be_isolated", refused.stderr)
+                    self.assertFalse(scheduled.exists())
         self.assertEqual(self.calls_made(), [])
 
     def test_symlinked_output_file_cannot_replace_scheduled_report(self):
