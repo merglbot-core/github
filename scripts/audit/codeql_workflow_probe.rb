@@ -151,7 +151,7 @@ module ReportPublication
     nil
   end
 
-  def assert_directory(path, expected)
+  def assert_directory(path, expected, include_files: true)
     [File.lstat('.'), File.lstat(path)].each do |stat|
       unless stat.directory? && inode(stat) == expected && stat.uid == Process.euid && (stat.mode & 0o022).zero?
         raise 'report_directory_changed'
@@ -171,8 +171,10 @@ module ReportPublication
 
       ancestor = parent
     end
-    [LATEST, HISTORY, LOCK, JOURNAL, JOURNAL_STAGE, LATEST_STAGE].each do |file|
-      paths << File.join(path, file) if checked_stat(file)
+    if include_files
+      [LATEST, HISTORY, LOCK, JOURNAL, JOURNAL_STAGE, LATEST_STAGE].each do |file|
+        paths << File.join(path, file) if checked_stat(file)
+      end
     end
     assert_safe_acl(paths)
   end
@@ -231,8 +233,11 @@ module ReportPublication
   end
 
   def report_history_row(report)
+    at = report.fetch('at')
+    raise 'invalid_report_timestamp' unless at.is_a?(String) && !at.empty?
+
     {
-      'at' => report.fetch('at'), 'status' => report.fetch('status'),
+      'at' => at, 'status' => report.fetch('status'),
       'swept' => report.fetch('repos_swept'), 'active' => report.fetch('repos_active'),
       'conflicts' => report.fetch('conflicts').map { |conflict| conflict.fetch('repo') },
       'unswept' => report.fetch('unswept').length
@@ -311,7 +316,9 @@ module ReportPublication
       # The durable latest records the committed boundary independently
       # of the journal. With no previous report, only offset zero can be valid.
       verify_alignment(history, offset, require_offset: true)
-      verify_staged_report(record, offset + row.bytesize, row)
+      # A missing stage may be discarded when the committed history is intact
+      # and no bytes need to be removed.
+      verify_staged_report(record, offset + row.bytesize, row) if size > offset || checked_stat(LATEST_STAGE)
       raise 'report_history_changed' if version == 1 && !row.start_with?(appended)
 
       history.truncate(offset) if size > offset
@@ -327,7 +334,7 @@ module ReportPublication
     sync_directory
   end
 
-  def publish_transaction(history, report, path, expected)
+  def publish_transaction(history, report, row, path, expected)
     raise 'report_history_changed' unless inode(history.stat) == inode(checked_stat(HISTORY))
 
     recover(history)
@@ -342,7 +349,8 @@ module ReportPublication
       baseline[HISTORY_END_OFFSET] = offset.to_s
       adopted = durable_stage(LATEST_STAGE, JSON.pretty_generate(baseline) + "\n")
       assert_directory(path, expected)
-      unless inode(checked_stat(HISTORY)) == inode(history.stat) && inode(checked_stat(LATEST)) == old_latest
+      unless inode(checked_stat(HISTORY)) == inode(history.stat) && inode(checked_stat(LATEST)) == old_latest &&
+             inode(checked_stat(LATEST_STAGE)) == adopted
         raise 'report_files_changed'
       end
 
@@ -350,7 +358,6 @@ module ReportPublication
       sync_directory
       old_latest = adopted
     end
-    row = bounded(JSON.generate(report_history_row(report)) + "\n")
     end_offset = offset + row.bytesize
     report[HISTORY_END_OFFSET] = end_offset.to_s
     new_latest = durable_stage(LATEST_STAGE, JSON.pretty_generate(report) + "\n")
@@ -358,6 +365,7 @@ module ReportPublication
                row: row, history: inode(history.stat),
                old_latest: old_latest, new_latest: new_latest }
     durable_stage(JOURNAL_STAGE, JSON.generate(record))
+    sync_directory
     File.rename(JOURNAL_STAGE, JOURNAL)
     sync_directory
     begin
@@ -366,7 +374,8 @@ module ReportPublication
       history.fsync
       raise 'report_history_changed' unless history.size == end_offset
       assert_directory(path, expected)
-      unless inode(checked_stat(HISTORY)) == record[:history] && inode(checked_stat(LATEST)) == old_latest
+      unless inode(checked_stat(HISTORY)) == record[:history] && inode(checked_stat(LATEST)) == old_latest &&
+             inode(checked_stat(LATEST_STAGE)) == new_latest
         raise 'report_files_changed'
       end
 
@@ -383,9 +392,13 @@ module ReportPublication
   end
 
   def publish(report, path, expected)
-    assert_directory(path, expected)
+    row = bounded(JSON.generate(report_history_row(report)) + "\n")
+    # Transaction filenames can disappear while another publisher owns the lock.
+    assert_directory(path, expected, include_files: false)
+    checked_stat(LOCK)
     File.open(LOCK, File::RDWR | File::CREAT | OPEN_SAFE, 0o600) do |lock|
       raise 'report_lock_changed' unless inode(lock.stat) == inode(checked_stat(LOCK))
+      assert_safe_acl([File.join(path, LOCK)])
 
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
       until lock.flock(File::LOCK_EX | File::LOCK_NB)
@@ -399,7 +412,7 @@ module ReportPublication
       checked_stat(HISTORY)
       File.open(HISTORY, File::RDWR | File::APPEND | File::CREAT | OPEN_SAFE, 0o600) do |history|
         history.binmode
-        publish_transaction(history, report, path, expected)
+        publish_transaction(history, report, row, path, expected)
       end
     end
   end

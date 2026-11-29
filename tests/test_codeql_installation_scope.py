@@ -291,6 +291,22 @@ else:
                               env={"PATH": os.environ["PATH"]}, capture_output=True, text=True,
                               timeout=10, check=False)
 
+    def test_invalid_report_timestamps_leave_committed_files_unchanged(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        initial = self.publish_fixture(out, "committed")
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        reports = (out / "latest.json", out / "history.jsonl")
+        before = [path.read_bytes() for path in reports]
+        for timestamp in ("", None, 12):
+            with self.subTest(timestamp=timestamp):
+                invalid = self.publish_fixture(out, timestamp)
+                self.assertEqual(invalid.returncode, 1, invalid.stderr)
+                self.assertIn("invalid_report_timestamp", invalid.stderr)
+                self.assertEqual([path.read_bytes() for path in reports], before)
+        following = self.publish_fixture(out, "following")
+        self.assertEqual(following.returncode, 0, following.stderr)
+
     def test_failed_history_append_never_publishes_latest(self):
         out = self.root / "publisher"
         out.mkdir()
@@ -455,6 +471,63 @@ require('node:module').syncBuiltinESMExports();
                 self.assertEqual(self.calls_made(), [])
 
         result = self.run_scanner()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), json.loads((self.output / "latest.json").read_text()))
+
+    def test_linux_search_only_existing_ancestor_does_not_require_directory_read(self):
+        parent = (self.root / "search-only").resolve()
+        self.output = parent / "report"
+        self.output.mkdir(parents=True)
+        preload = self.root / "search-only.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const open = fs.openSync;
+const access = fs.accessSync;
+const darwin = process.platform === 'darwin';
+const denied = () => Object.assign(new Error('fixture_search_only'), { code: 'EACCES' });
+Object.defineProperty(process, 'platform', { value: 'linux' });
+fs.openSync = (path, flags, ...args) => {
+  if (path === PARENT) throw denied();
+  // Keep actual directory opens native outside the simulated ancestor.
+  if (darwin && typeof flags === 'number' && (flags & fs.constants.O_DIRECTORY)) flags |= 0x40000000;
+  return open(path, flags, ...args);
+};
+fs.accessSync = (path, mode) => {
+  if (path === PARENT && mode === fs.constants.W_OK) throw denied();
+  return access(path, mode);
+};
+require('node:module').syncBuiltinESMExports();
+""".replace("PARENT", json.dumps(str(parent))))
+        result = self.run_scanner(preload=preload)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), json.loads((self.output / "latest.json").read_text()))
+
+    def test_publication_preserves_large_inode_identity(self):
+        self.output = self.output.resolve()
+        preload = self.root / "large-inode.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const cp = require('node:child_process');
+const stat = fs.lstatSync;
+const exec = cp.execFileSync;
+const ino = 9007199254740993n;
+fs.lstatSync = (path, ...args) => {
+  const result = stat(path, ...args);
+  if (result && (path === TARGET || path === '.')) {
+    result.ino = typeof result.ino === 'bigint' ? ino : Number(ino);
+  }
+  return result;
+};
+cp.execFileSync = (file, args, ...options) => {
+  if (args[1] === 'publish') {
+    if (args[4] !== String(ino)) throw new Error('fixture_inode_rounded');
+    args = [...args.slice(0, 4), String(stat(TARGET, { bigint: true }).ino)];
+  }
+  return exec(file, args, ...options);
+};
+require('node:module').syncBuiltinESMExports();
+""".replace("TARGET", json.dumps(str(self.output))))
+        result = self.run_scanner(preload=preload)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), json.loads((self.output / "latest.json").read_text()))
 
@@ -690,7 +763,7 @@ end)
                          ["legacy", "retried"])
         self.assertEqual(json.loads(latest.read_bytes())["history_end_offset"], str(history.stat().st_size))
 
-    def test_recovery_preserves_files_if_the_staged_report_is_missing(self):
+    def test_recovery_can_discard_missing_stage_before_append(self):
         out = self.root / "publisher"
         out.mkdir()
         initial = self.publish_fixture(out, "committed")
@@ -710,12 +783,73 @@ end)
         interrupted = self.publish_fixture(out, "interrupted", preload)
         self.assertEqual(interrupted.returncode, -9, interrupted.stderr)
         (out / ".report-latest.pending").unlink()
-        before = tuple(path.read_bytes() for path in (latest, history, journal))
+        before = latest.read_bytes(), history.read_bytes()
+        self.assertTrue(journal.is_file())
 
         retried = self.publish_fixture(out, "retried")
-        self.assertEqual(retried.returncode, 1, retried.stderr)
-        self.assertIn("report_transaction_unverified", retried.stderr)
-        self.assertEqual(tuple(path.read_bytes() for path in (latest, history, journal)), before)
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertFalse(journal.exists())
+        self.assertTrue(history.read_bytes().startswith(before[1]))
+        self.assertEqual([json.loads(line)["at"] for line in history.read_text().splitlines()],
+                         ["committed", "retried"])
+        self.assertEqual(json.loads(latest.read_bytes())["at"], "retried")
+
+    def test_stage_is_synced_before_journal_becomes_visible(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        preload = self.root / "directory-sync-order.rb"
+        preload.write_text("""
+File.prepend(Module.new do
+  def fsync
+    result = super
+    if path == '.' && File.file?('.report-latest.pending') && File.file?('.report-journal.pending')
+      File.write('stage-synced', '')
+    end
+    result
+  end
+end)
+File.singleton_class.prepend(Module.new do
+  def rename(before, after)
+    if after == '.report-journal' && !File.file?('stage-synced')
+      raise 'fixture_stage_not_synced'
+    end
+    super
+  end
+end)
+""")
+        result = self.publish_fixture(out, "committed", preload)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((out / "stage-synced").is_file())
+
+    def test_unverified_stage_at_commit_preserves_previous_report_pair(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        self.assertEqual(self.publish_fixture(out, "committed").returncode, 0)
+        reports = (out / "latest.json", out / "history.jsonl")
+        before = [path.read_bytes() for path in reports]
+        preload = self.root / "stage-stat-fault.rb"
+        preload.write_text("""
+File.prepend(Module.new do
+  def fsync
+    result = super
+    $appended_history_synced = true if path == 'history.jsonl'
+    result
+  end
+end)
+File.singleton_class.prepend(Module.new do
+  def lstat(path)
+    if path == '.report-latest.pending' && $appended_history_synced
+      $staged_checks = ($staged_checks || 0) + 1
+      raise Errno::ENOENT if $staged_checks == 2
+    end
+    super
+  end
+end)
+""")
+        refused = self.publish_fixture(out, "unverified", preload)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("report_files_changed", refused.stderr)
+        self.assertEqual([path.read_bytes() for path in reports], before)
 
     def test_unjournaled_partial_history_is_refused_without_modifying_reports(self):
         out = self.root / "publisher"
@@ -755,6 +889,14 @@ end)
 """)
         second_preload = self.root / "second-barrier.rb"
         second_preload.write_text("""
+File.singleton_class.prepend(Module.new do
+  def lstat(path)
+    if ['.report-journal', '.report-latest.pending'].include?(path) && !File.exist?('second-attempted-lock')
+      raise 'fixture_transaction_file_read_before_lock'
+    end
+    super
+  end
+end)
 File.prepend(Module.new do
   def flock(mode)
     File.write('second-attempted-lock', '') if path == '.report.lock'
@@ -898,6 +1040,25 @@ end)
         self.assertGreater(len(json.dumps(expected)), 128 * 1024)
         self.assertEqual(json.loads(result.stdout), expected)
         self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 1)
+
+    def test_report_stdout_identity_must_differ_from_history(self):
+        initial = self.run_scanner()
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        reports = (self.output / "latest.json", self.output / "history.jsonl")
+        before = [path.read_bytes() for path in reports]
+        preload = self.root / "stdout-identity.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const fstat = fs.fstatSync;
+fs.fstatSync = (fd, options) => {
+  return fd === 1 ? fs.statSync(HISTORY, options) : fstat(fd, options);
+};
+require('node:module').syncBuiltinESMExports();
+""".replace("HISTORY", json.dumps(str(reports[1]))))
+        refused = self.run_scanner(preload=preload)
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("report_stdout_alias", refused.stderr)
+        self.assertEqual([path.read_bytes() for path in reports], before)
 
     def test_regular_stdout_file_retries_short_writes_and_fails_on_no_progress(self):
         for blocked in (False, True):

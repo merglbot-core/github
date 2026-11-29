@@ -90,13 +90,18 @@ const OUT_DIR = isolatedOutput ? resolve(isolatedOutput) : SCHEDULED_DIR;
 const LATEST = 'latest.json';
 const HISTORY = 'history.jsonl';
 const OUTPUT_DRAIN_MS = 4000;
+const OUTPUT_UID = BigInt(process.geteuid());
+
+function outputStat(path) {
+  return lstatSync(path, { bigint: true, throwIfNoEntry: false });
+}
 
 function sameInode(a, b) {
   return a && b && a.dev === b.dev && a.ino === b.ino;
 }
 
 function checkReportFile(stat) {
-  if (stat && (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.geteuid() || (stat.mode & 0o022))) {
+  if (stat && (!stat.isFile() || stat.nlink !== 1n || stat.uid !== OUTPUT_UID || (stat.mode & 0o022n))) {
     throw new Error('unsafe_report_destination');
   }
 }
@@ -128,13 +133,28 @@ function checkOutputAcl(paths) {
   }
 }
 
-function syncOutputParent(parent, parentStat) {
+function syncOutputParent(parent, parentStat, createdChild) {
   // Darwin's O_SEARCH is O_EXEC | O_DIRECTORY (sys/fcntl.h). Syncing a
   // directory entry needs no permission to list the parent's contents.
   const access = process.platform === 'darwin' ? 0x40000000 : constants.O_RDONLY;
-  const fd = openSync(parent, access | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  let fd;
   try {
-    if (!sameInode(fstatSync(fd), parentStat)) throw new Error('report_directory_changed');
+    fd = openSync(parent, access | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  } catch (error) {
+    // On Linux an established search-only ancestor cannot be opened for fsync.
+    // Only skip it if this process could not have created its child.
+    if (process.platform !== 'linux' || error.code !== 'EACCES' || createdChild) throw error;
+    if (!sameInode(outputStat(parent), parentStat)) throw new Error('report_directory_changed');
+    try {
+      accessSync(parent, constants.W_OK);
+    } catch (writeError) {
+      if (writeError.code === 'EACCES') return;
+      throw writeError;
+    }
+    throw error;
+  }
+  try {
+    if (!sameInode(fstatSync(fd, { bigint: true }), parentStat)) throw new Error('report_directory_changed');
     fsyncSync(fd);
   } finally {
     closeSync(fd);
@@ -147,47 +167,49 @@ function outputDirectory({ create = false } = {}) {
   if (isolatedOutput && target === scheduledPath) throw new Error('output_must_be_isolated');
 
   let path = parse(target).root;
-  let stat = lstatSync(path);
+  let stat = outputStat(path);
   const parents = [];
   let checkedBeforeCreate = false;
   for (const component of target.slice(path.length).split(sep).filter(Boolean)) {
     const parent = path;
-    parents.push([parent, stat]);
+    const edge = { parent, stat, createdChild: false };
+    parents.push(edge);
     path = join(path, component);
-    if (create && !lstatSync(path, { throwIfNoEntry: false })) {
+    if (create && !outputStat(path)) {
       if (!checkedBeforeCreate) {
-        checkOutputAcl(parents.map(([dir]) => dir));
+        checkOutputAcl(parents.map(({ parent }) => parent));
         checkedBeforeCreate = true;
       }
       try {
         mkdirSync(path, { mode: 0o700 });
+        edge.createdChild = true;
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
       }
     }
-    stat = lstatSync(path);
-    if (!stat.isDirectory() || (path === target && (stat.uid !== process.geteuid() || (stat.mode & 0o022)))) {
+    stat = outputStat(path);
+    if (!stat?.isDirectory() || (path === target && (stat.uid !== OUTPUT_UID || (stat.mode & 0o022n)))) {
       throw new Error('unsafe_report_directory');
     }
-    if ((stat.uid !== 0 && stat.uid !== process.geteuid()) || ((stat.mode & 0o022) && !(stat.mode & 0o1000))) {
+    if ((stat.uid !== 0n && stat.uid !== OUTPUT_UID) || ((stat.mode & 0o022n) && !(stat.mode & 0o1000n))) {
       throw new Error('unsafe_report_ancestor');
     }
   }
-  if (isolatedOutput && sameInode(stat, lstatSync(scheduledPath, { throwIfNoEntry: false }))) {
+  if (isolatedOutput && sameInode(stat, outputStat(scheduledPath))) {
     throw new Error('output_must_be_isolated');
   }
   if (create) {
-    const paths = [...parents.map(([dir]) => dir), path];
+    const paths = [...parents.map(({ parent }) => parent), path];
     for (const file of [LATEST, HISTORY]) {
       const full = join(path, file);
-      const fileStat = lstatSync(full, { throwIfNoEntry: false });
+      const fileStat = outputStat(full);
       checkReportFile(fileStat);
       if (fileStat) paths.push(full);
     }
     checkOutputAcl(paths);
     // Existing names may have been created by an interrupted or concurrent
     // invocation. Make the entire path durable before starting collection.
-    for (const [parent, identity] of parents.reverse()) syncOutputParent(parent, identity);
+    for (const edge of parents.reverse()) syncOutputParent(edge.parent, edge.stat, edge.createdChild);
   }
   return { path, stat };
 }
@@ -560,18 +582,27 @@ function collect() {
 function assertDestination() {
   const current = outputDirectory();
   if (current.path !== destination.path || !sameInode(current.stat, destination.stat)
-      || !sameInode(lstatSync('.'), destination.stat)) {
+      || !sameInode(outputStat('.'), destination.stat)) {
     throw new Error('report_directory_changed');
   }
   for (const file of [LATEST, HISTORY]) {
-    checkReportFile(lstatSync(file, { throwIfNoEntry: false }));
+    checkReportFile(outputStat(file));
   }
+}
+
+function checkedStdout() {
+  const stdout = fstatSync(1, { bigint: true });
+  if (stdout.isFile() && [LATEST, HISTORY].some(file => sameInode(stdout, outputStat(join(destination.path, file))))) {
+    throw new Error('report_stdout_alias');
+  }
+  return stdout;
 }
 
 function publishReport(json) {
   // Relative writes remain bound to this directory even if its name changes.
   process.chdir(destination.path);
   assertDestination();
+  checkedStdout();
   let offset;
   try {
     offset = execFileSync(ruby, [probeScript, 'publish', destination.path,
@@ -612,7 +643,7 @@ async function finishOutput(stdout, stderr = '') {
   const writeStdout = () => {
     if (!stdout) return true;
     try {
-      return fstatSync(1).isFile() ? writeReportFile(1, stdout) : write(process.stdout, stdout);
+      return checkedStdout().isFile() ? writeReportFile(1, stdout) : write(process.stdout, stdout);
     } catch {
       return false;
     }
