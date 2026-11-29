@@ -2,16 +2,21 @@
 
 import json
 import os
+import select
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/audit/codeql-conflict-scan.mjs"
+PROBE = SCRIPT.with_name("codeql_workflow_probe.rb")
 
 
 class InstallationScopeTest(unittest.TestCase):
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -38,6 +43,7 @@ Path(os.environ['GH_PROOF']).write_text(json.dumps({
     'fallback_empty': os.environ.get('GITHUB_TOKEN') == '',
     'prompt_disabled': os.environ.get('GH_PROMPT_DISABLED') == '1',
     'isolated_config': Path(os.environ.get('GH_CONFIG_DIR', '')).name.startswith('merglbot-codeql-gh-'),
+    'absolute_config': os.path.isabs(os.environ.get('GH_CONFIG_DIR', '')),
 }))
 path = args[1]
 mode = os.environ.get('GH_FIXTURE_MODE')
@@ -168,8 +174,14 @@ elif path == 'repos/merglbot-core/second/code-scanning/default-setup':
 elif path == 'repos/merglbot-core/second/contents/.github/workflows' and mode == 'malformed_second':
     print(json.dumps([None, {'name': 'codeql.yml'}]))
 elif path == 'user/orgs':
+    if mode == 'org_diagnostic':
+        print('HTTP 403 synthetic-diagnostic-marker', file=sys.stderr)
+        sys.exit(1)
     print(json.dumps([[{'login': 'merglbot-core'}] + ([{'login': 42}] if mode == 'invalid_login' else [])]))
 elif path.startswith('orgs/merglbot-core/repos?'):
+    if mode == 'repo_diagnostic':
+        print('HTTP 403 synthetic-diagnostic-marker', file=sys.stderr)
+        sys.exit(1)
     repos = [{'id': 17, 'name': 'example',
               'full_name': 'merglbot-core/example',
               'archived': False, 'disabled': False}]
@@ -213,6 +225,672 @@ else:
             args.append("--quiet")
         return subprocess.run(args, env=env, stdout=stdout, stderr=stderr, text=True, timeout=15, check=False)
 
+    def scheduled_command(self, fixture_mode=None, preload=None, organizations=()):
+        env = dict(os.environ, HOME=str(self.root), PATH=f"{self.bin}:{os.environ['PATH']}",
+                   GH_CALLS=str(self.calls), GH_PROOF=str(self.proof))
+        env.pop("GH_FIXTURE_MODE", None)
+        if fixture_mode:
+            env["GH_FIXTURE_MODE"] = fixture_mode
+        args = ["node"]
+        if preload is not None:
+            args.extend(["--require", str(preload)])
+        args.extend([str(SCRIPT), "--json", "--quiet"])
+        for name in organizations:
+            args.extend(["--org", name])
+        return args, env
+
+    def run_scheduled(self, fixture_mode=None, preload=None, organizations=()):
+        args, env = self.scheduled_command(fixture_mode, preload, organizations)
+        return subprocess.run(args, env=env, capture_output=True, text=True, timeout=15, check=False)
+
+    def test_output_directory_as_history_refused_before_reads(self):
+        out = self.root / ".merglbot/codeql-conflict"
+        (out / "history.jsonl").mkdir(parents=True)
+        (out / "latest.json").write_text("previous")
+        result = self.run_scheduled()
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(self.calls_made(), [])
+        self.assertEqual((out / "latest.json").read_text(), "previous")
+
+    def test_scheduled_latest_symlink_refused_before_reads(self):
+        out = self.root / ".merglbot/codeql-conflict"
+        out.mkdir(parents=True)
+        other = self.root / "existing.json"
+        other.write_text("previous")
+        (out / "latest.json").symlink_to(other)
+        self.assertEqual(self.run_scheduled().returncode, 1)
+        self.assertEqual(self.calls_made(), [])
+        self.assertEqual(other.read_text(), "previous")
+
+    def test_canary_hardlinked_report_files_refused_before_reads(self):
+        self.output.mkdir()
+        other = self.root / "existing.json"
+        other.write_text("previous")
+        for name in ("latest.json", "history.jsonl"):
+            with self.subTest(name=name):
+                out = self.output / name
+                os.link(other, out)
+                self.assertEqual(self.run_scanner().returncode, 1)
+                self.assertEqual(self.calls_made(), [])
+                self.assertEqual(other.read_text(), "previous")
+                out.unlink()
+
+    def publisher_command(self, out, preload=None):
+        args = ["ruby"]
+        if preload is not None:
+            args.extend(["-r", str(preload)])
+        stat = out.stat()
+        return [*args, str(PROBE), "publish", str(out.resolve()), str(stat.st_dev), str(stat.st_ino)]
+
+    def report_input(self, at, status="OK"):
+        return json.dumps({"at": at, "status": status, "repos_swept": 1, "repos_active": 1,
+                           "conflicts": [], "unswept": []})
+
+    def publish_fixture(self, out, at, preload=None):
+        return subprocess.run(self.publisher_command(out, preload), cwd=out, input=self.report_input(at),
+                              env={"PATH": os.environ["PATH"]}, capture_output=True, text=True,
+                              timeout=10, check=False)
+
+    def test_failed_history_append_never_publishes_latest(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        self.assertEqual(self.publish_fixture(out, "previous").returncode, 0)
+        previous_latest = (out / "latest.json").read_bytes()
+        previous_history = (out / "history.jsonl").read_bytes()
+        preload = self.root / "append-failure.rb"
+        preload.write_text("""
+File.prepend(Module.new do
+  def write(bytes)
+    return super unless path == 'history.jsonl'
+
+    super(bytes.byteslice(0, 8))
+    raise 'fixture_append_failure'
+  end
+end)
+""")
+        result = self.publish_fixture(out, "failed", preload)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("fixture_append_failure", result.stderr)
+        self.assertEqual((out / "latest.json").read_bytes(), previous_latest)
+        self.assertEqual((out / "history.jsonl").read_bytes(), previous_history)
+        self.assertFalse((out / ".report-journal").exists())
+
+    def test_linked_output_ancestor_refused_in_both_modes_before_reads(self):
+        real = self.root / "elsewhere"
+        (real / "codeql-conflict").mkdir(parents=True)
+        marker = real / "codeql-conflict" / "latest.json"
+        marker.write_text("previous")
+        link = self.root / ".merglbot"
+        link.symlink_to(real, target_is_directory=True)
+        self.assertEqual(self.run_scheduled().returncode, 1)
+        self.output = link / "isolated"
+        self.assertEqual(self.run_scanner().returncode, 1)
+        self.assertEqual(self.calls_made(), [])
+        self.assertEqual(marker.read_text(), "previous")
+        self.assertFalse((real / "isolated").exists())
+
+    def test_custom_tmpdir_symlink_is_rejected_before_collection(self):
+        target = self.root / "target"
+        target.mkdir()
+        alias = self.root / "temporary-alias"
+        alias.symlink_to(target, target_is_directory=True)
+        args, env = self.scheduled_command()
+        env["TMPDIR"] = str(alias)
+        args.extend(["--installation-scope", str(self.scope), "--output-dir", str(alias / "reports")])
+
+        result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15, check=False)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("unsafe_report_directory", result.stderr)
+        self.assertEqual(self.calls_made(), [])
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_relative_tmpdir_config_is_absolute_and_removed_after_publication(self):
+        temp = self.root / "relative-temp"
+        temp.mkdir()
+        args, env = self.scheduled_command()
+        env.update({"TMPDIR": temp.name, "GH_TOKEN": "fixture-only"})
+        args.extend(["--installation-scope", str(self.scope), "--output-dir", str(self.output)])
+
+        result = subprocess.run(args, env=env, cwd=self.root, capture_output=True, text=True,
+                                timeout=15, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(self.proof.read_text())["absolute_config"])
+        self.assertEqual(json.loads(result.stdout), json.loads((self.output / "latest.json").read_text()))
+        self.assertEqual(list(temp.iterdir()), [])
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS extended ACLs")
+    def test_macos_acl_can_override_mode_bits_for_report_paths(self):
+        parent = self.root / "protected"
+        parent.mkdir(mode=0o700)
+        self.output = parent / "report"
+
+        def set_acl(path, rule):
+            subprocess.run(["/bin/chmod", "+a", rule, str(path)], check=True, capture_output=True)
+            self.addCleanup(subprocess.run, ["/bin/chmod", "-N", str(path)], check=True, capture_output=True)
+
+        set_acl(parent, "everyone allow delete_child")
+        result = self.run_scanner()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("unsafe_report_acl", result.stderr)
+        self.assertEqual(self.calls_made(), [])
+        self.assertFalse(self.output.exists())
+
+        subprocess.run(["/bin/chmod", "-N", str(parent)], check=True, capture_output=True)
+        set_acl(parent, "everyone deny delete_child")
+        set_acl(parent, "everyone allow list")
+        # The deny and read-only entries do not grant write access.
+        self.output.mkdir(mode=0o700)
+        clean = self.run_scanner()
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        latest = self.output / "latest.json"
+        original = latest.read_bytes()
+        calls = self.calls_made()
+        set_acl(latest, "everyone allow write")
+        refused = self.run_scanner()
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("unsafe_report_acl", refused.stderr)
+        self.assertEqual(self.calls_made(), calls)
+        self.assertEqual(latest.read_bytes(), original)
+
+    def test_each_new_output_name_is_synced_in_its_parent(self):
+        self.output = self.root / "a" / "b" / "c"
+        trace = self.root / "sync.txt"
+        preload = self.root / "trace-sync.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const sync = fs.fsyncSync;
+fs.fsyncSync = (fd) => {
+  sync(fd);
+  const stat = fs.fstatSync(fd, { bigint: true });
+  fs.appendFileSync(TRACE, `${stat.dev}:${stat.ino}\\n`);
+};
+require('node:module').syncBuiltinESMExports();
+""".replace("TRACE", json.dumps(str(trace))))
+
+        result = self.run_scanner(preload=preload)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        parents = self.output.resolve().parents
+        self.assertEqual(trace.read_text().splitlines(),
+                         [f"{path.stat().st_dev}:{path.stat().st_ino}" for path in parents])
+
+    def test_failed_parent_sync_stops_before_collection(self):
+        self.output = self.root / "new" / "report"
+        preload = self.root / "fail-sync.cjs"
+        preload.write_text("""
+require('node:fs').fsyncSync = () => { throw new Error('fixture_parent_fsync_failed'); };
+require('node:module').syncBuiltinESMExports();
+""")
+        result = self.run_scanner(preload=preload)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("fixture_parent_fsync_failed", result.stderr)
+        self.assertFalse((self.output / "latest.json").exists())
+        self.assertFalse((self.output / "history.jsonl").exists())
+        self.assertEqual(self.calls_made(), [])
+
+    def test_retry_syncs_existing_output_parents_before_collection(self):
+        parent = self.root / "pending-parent"
+        self.output = parent / "report"
+        preload = self.root / "unflushed-parent.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const parent = PARENT;
+const sync = fs.fsyncSync;
+fs.fsyncSync = (fd) => {
+  const actual = fs.fstatSync(fd, { bigint: true });
+  const target = fs.statSync(parent, { bigint: true });
+  if (actual.ino === target.ino && actual.dev === target.dev) {
+    throw new Error('fixture_output_parent_not_durable');
+  }
+  return sync(fd);
+};
+require('node:module').syncBuiltinESMExports();
+""".replace("PARENT", json.dumps(str(parent))))
+        for attempt in ("first use", "retry with existing directories"):
+            with self.subTest(attempt=attempt):
+                result = self.run_scanner(preload=preload)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("fixture_output_parent_not_durable", result.stderr)
+                self.assertTrue(parent.is_dir())
+                self.assertFalse((self.output / "latest.json").exists())
+                self.assertEqual(self.calls_made(), [])
+
+        result = self.run_scanner()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), json.loads((self.output / "latest.json").read_text()))
+
+    def test_oversize_serialized_report_preserves_previous_files(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        self.assertEqual(self.publish_fixture(out, "previous").returncode, 0)
+        published = [out / "latest.json", out / "history.jsonl"]
+        before = [path.read_bytes() for path in published]
+        preload = self.root / "lower-limit.rb"
+        preload.write_text("""
+TracePoint.new(:end) do |event|
+  next unless event.self.name == 'ReportPublication'
+
+  event.self.send(:remove_const, :MAX_BYTES)
+  event.self.const_set(:MAX_BYTES, 384)
+end.enable
+""")
+        report = json.loads(self.report_input("oversized"))
+        report["errors"] = ["x"] * 40
+        compact = json.dumps(report, separators=(",", ":"))
+        self.assertLess(len(compact), 384)
+        self.assertGreater(len(json.dumps(report, indent=2)), 384)
+
+        result = subprocess.run(self.publisher_command(out, preload), cwd=out, input=compact,
+                                env={"PATH": os.environ["PATH"]}, capture_output=True, text=True,
+                                timeout=10, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("report_too_large", result.stderr)
+        self.assertEqual([path.read_bytes() for path in published], before)
+        self.assertFalse((out / ".report-journal").exists())
+        self.assertFalse((out / ".report-latest.pending").exists())
+        self.assertEqual(self.publish_fixture(out, "next", preload).returncode, 0)
+
+    def test_scheduled_diagnostics_only_emit_bounded_categories(self):
+        latest = self.root / ".merglbot/codeql-conflict/latest.json"
+        for mode in ("org_diagnostic", "repo_diagnostic"):
+            with self.subTest(mode=mode):
+                result = self.run_scheduled(mode)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertEqual(report, json.loads(latest.read_text()))
+                self.assertNotIn("synthetic-diagnostic-marker", result.stdout + result.stderr + latest.read_text())
+                diagnostics = [*report["errors"], report["orgs"].get("merglbot-core", {}).get("error", "")]
+                self.assertTrue(any(message.endswith("auth_or_scope_denied") for message in diagnostics))
+
+    def test_replaced_report_directory_is_denied_after_collection(self):
+        preload = self.root / "replace-directory.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const path = require('node:path');
+const cp = require('node:child_process');
+const realExec = cp.execFileSync;
+cp.execFileSync = (...args) => {
+  const out = path.join(process.env.HOME, '.merglbot/codeql-conflict');
+  if (args[0] === 'gh' && !fs.existsSync(out + '.prior')) {
+    fs.renameSync(out, out + '.prior');
+    fs.mkdirSync(out);
+  }
+  return realExec(...args);
+};
+require('node:module').syncBuiltinESMExports();
+""")
+        result = self.run_scheduled(preload=preload)
+        out = self.root / ".merglbot/codeql-conflict"
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("report_directory_changed", result.stderr)
+        self.assertEqual(list(out.iterdir()), [])
+        self.assertEqual(list(out.with_name("codeql-conflict.prior").iterdir()), [])
+
+    def test_failed_rename_rolls_history_back_and_allows_retry(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        self.assertEqual(self.publish_fixture(out, "previous").returncode, 0)
+        latest = out / "latest.json"
+        history = out / "history.jsonl"
+        before = latest.read_bytes(), history.read_bytes()
+        preload = self.root / "rename-failure.rb"
+        preload.write_text("""
+File.singleton_class.prepend(Module.new do
+  def rename(before, after)
+    raise 'fixture_rename_failure' if after == 'latest.json'
+
+    super
+  end
+end)
+""")
+        result = self.publish_fixture(out, "failed", preload)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("fixture_rename_failure", result.stderr)
+        self.assertEqual((latest.read_bytes(), history.read_bytes()), before)
+        self.assertFalse((out / ".report-journal").exists())
+        self.assertEqual(self.publish_fixture(out, "retried").returncode, 0)
+        self.assertEqual([json.loads(row)["at"] for row in history.read_text().splitlines()],
+                         ["previous", "retried"])
+
+    def test_interrupted_publish_recovers_on_either_side_of_rename(self):
+        for point, expected in (("before", ["first", "last"]),
+                                ("after", ["first", "interrupted", "last"])):
+            with self.subTest(point=point):
+                out = self.root / point
+                out.mkdir()
+                self.assertEqual(self.publish_fixture(out, "first").returncode, 0)
+                preload = self.root / f"crash-{point}.rb"
+                before_rename = point == "before"
+                preload.write_text(f"""
+File.singleton_class.prepend(Module.new do
+  def rename(before, after)
+    return super unless after == 'latest.json'
+
+    super unless {str(before_rename).lower()}
+    Process.kill('KILL', Process.pid)
+  end
+end)
+""")
+                interrupted = self.publish_fixture(out, "interrupted", preload)
+                self.assertEqual(interrupted.returncode, -9)
+                self.assertTrue((out / ".report-journal").exists())
+                result = self.publish_fixture(out, "last")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse((out / ".report-journal").exists())
+                self.assertEqual([json.loads(line)["at"]
+                                  for line in (out / "history.jsonl").read_text().splitlines()], expected)
+                self.assertEqual(json.loads((out / "latest.json").read_text())["at"], "last")
+
+    def test_failed_rollback_leaves_recoverable_journal(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        self.assertEqual(self.publish_fixture(out, "first").returncode, 0)
+        preload = self.root / "rollback-failure.rb"
+        preload.write_text("""
+File.singleton_class.prepend(Module.new do
+  def rename(before, after)
+    raise 'fixture_rename_failure' if after == 'latest.json'
+
+    super
+  end
+end)
+File.prepend(Module.new do
+  def truncate(size)
+    raise 'fixture_truncate_failure' if path == 'history.jsonl'
+
+    super
+  end
+end)
+""")
+        result = self.publish_fixture(out, "failed", preload)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("fixture_truncate_failure", result.stderr)
+        self.assertTrue((out / ".report-journal").exists())
+        retry = self.publish_fixture(out, "retried")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual([json.loads(line)["at"]
+                          for line in (out / "history.jsonl").read_text().splitlines()], ["first", "retried"])
+
+    def test_recovers_torn_append_only_with_intact_committed_prefix(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        for sample in ("first", "latest"):
+            written = self.publish_fixture(out, sample)
+            self.assertEqual(written.returncode, 0, written.stderr)
+        latest = out / "latest.json"
+        history = out / "history.jsonl"
+        journal = out / ".report-journal"
+        previous_latest, prefix = latest.read_bytes(), history.read_bytes()
+        preload = self.root / "torn-append.rb"
+        preload.write_text("""
+File.prepend(Module.new do
+  def write(bytes)
+    return super unless path == 'history.jsonl'
+
+    super(bytes.byteslice(0, 4) + "\\x00" * 8)
+    flush
+    Process.kill('KILL', Process.pid)
+  end
+end)
+""")
+        interrupted = self.publish_fixture(out, "interrupted", preload)
+        self.assertEqual(interrupted.returncode, -9, interrupted.stderr)
+        torn = history.read_bytes()
+        self.assertEqual(torn[:len(prefix)], prefix)
+        self.assertIn(b"\x00", torn[len(prefix):])
+        self.assertTrue(journal.is_file())
+        self.assertEqual(latest.read_bytes(), previous_latest)
+
+        # Damage an older committed row while leaving the row matching latest intact.
+        changed = torn.replace(b'"first"', b'"other"', 1)
+        self.assertNotEqual(changed, torn)
+        history.write_bytes(changed)
+        refused = self.publish_fixture(out, "not-committed")
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("report_history_changed", refused.stderr)
+        self.assertEqual(history.read_bytes(), changed)
+        self.assertEqual(latest.read_bytes(), previous_latest)
+        self.assertTrue(journal.is_file())
+
+        history.write_bytes(torn)
+        retried = self.publish_fixture(out, "retried")
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertEqual(history.read_bytes()[:len(prefix)], prefix)
+        self.assertEqual([json.loads(line)["at"] for line in history.read_text().splitlines()],
+                         ["first", "latest", "retried"])
+        self.assertEqual(json.loads(latest.read_text())["at"], "retried")
+        self.assertFalse(journal.exists())
+
+    def test_legacy_report_gains_a_durable_boundary_before_the_next_append(self):
+        out = self.root / "legacy-report"
+        out.mkdir()
+        self.assertEqual(self.publish_fixture(out, "legacy").returncode, 0)
+        latest = out / "latest.json"
+        history = out / "history.jsonl"
+        legacy = json.loads(latest.read_bytes())
+        legacy.pop("history_end_offset")
+        latest.write_text(json.dumps(legacy))
+        previous = history.read_bytes()
+        preload = self.root / "interrupt-after-journal.rb"
+        preload.write_text("""
+File.singleton_class.prepend(Module.new do
+  def rename(before, after)
+    super
+    Process.kill('KILL', Process.pid) if after == '.report-journal'
+  end
+end)
+""")
+        interrupted = self.publish_fixture(out, "interrupted", preload)
+        self.assertEqual(interrupted.returncode, -9, interrupted.stderr)
+        self.assertEqual(history.read_bytes(), previous)
+        self.assertEqual(json.loads(latest.read_bytes()), {**legacy, "history_end_offset": str(len(previous))})
+
+        retried = self.publish_fixture(out, "retried")
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertEqual([json.loads(line)["at"] for line in history.read_text().splitlines()],
+                         ["legacy", "retried"])
+        self.assertEqual(json.loads(latest.read_bytes())["history_end_offset"], str(history.stat().st_size))
+
+    def test_recovery_preserves_files_if_the_staged_report_is_missing(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        initial = self.publish_fixture(out, "committed")
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        latest = out / "latest.json"
+        history = out / "history.jsonl"
+        journal = out / ".report-journal"
+        preload = self.root / "interrupt-before-append.rb"
+        preload.write_text("""
+File.prepend(Module.new do
+  def write(bytes)
+    Process.kill('KILL', Process.pid) if path == 'history.jsonl'
+    super
+  end
+end)
+""")
+        interrupted = self.publish_fixture(out, "interrupted", preload)
+        self.assertEqual(interrupted.returncode, -9, interrupted.stderr)
+        (out / ".report-latest.pending").unlink()
+        before = tuple(path.read_bytes() for path in (latest, history, journal))
+
+        retried = self.publish_fixture(out, "retried")
+        self.assertEqual(retried.returncode, 1, retried.stderr)
+        self.assertIn("report_transaction_unverified", retried.stderr)
+        self.assertEqual(tuple(path.read_bytes() for path in (latest, history, journal)), before)
+
+    def test_unjournaled_partial_history_is_refused_without_modifying_reports(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        self.assertEqual(self.publish_fixture(out, "first").returncode, 0)
+        history = out / "history.jsonl"
+        latest = out / "latest.json"
+        for fragment in (b'{"at":"partial"', b'not-json\n'):
+            with self.subTest(fragment=fragment):
+                history.write_bytes(fragment)
+                before = latest.read_bytes()
+                result = self.publish_fixture(out, "second")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("invalid_history_tail", result.stderr)
+                self.assertEqual(history.read_bytes(), fragment)
+                self.assertEqual(latest.read_bytes(), before)
+
+    def test_two_processes_publish_latest_in_history_order(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        preload = self.root / "publication-barrier.rb"
+        preload.write_text("""
+File.singleton_class.prepend(Module.new do
+  def rename(before, after)
+    if after == 'latest.json'
+      File.write('first-appended', '')
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 8
+      until File.exist?('release-first')
+        raise 'publication_fixture_timeout' if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
+        sleep(0.01)
+      end
+    end
+    super
+  end
+end)
+""")
+        second_preload = self.root / "second-barrier.rb"
+        second_preload.write_text("""
+File.prepend(Module.new do
+  def flock(mode)
+    File.write('second-attempted-lock', '') if path == '.report.lock'
+    super
+  end
+end)
+""")
+
+        def start(at, barrier):
+            return subprocess.Popen(self.publisher_command(out, barrier), cwd=out,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    env={"PATH": os.environ["PATH"]})
+
+        def submit_and_wait(process, at, marker):
+            process.stdin.write(self.report_input(at))
+            process.stdin.close()
+            deadline = time.monotonic() + 4
+            while not (out / marker).exists() and process.poll() is None:
+                if time.monotonic() >= deadline:
+                    self.fail(f"publication never reached {marker}")
+                time.sleep(0.01)
+            self.assertTrue((out / marker).exists(), marker)
+
+        history = out / "history.jsonl"
+        with start("first", preload) as first:
+            try:
+                submit_and_wait(first, "first", "first-appended")
+                with start("second", second_preload) as second:
+                    try:
+                        submit_and_wait(second, "second", "second-attempted-lock")
+                        self.assertEqual(len(history.read_text().splitlines()), 1)
+                    finally:
+                        (out / "release-first").touch()
+                    self.assertEqual(second.wait(timeout=10), 0, second.stderr.read())
+                    self.assertEqual(int(second.stdout.read()), history.stat().st_size)
+            finally:
+                (out / "release-first").touch()
+            self.assertEqual(first.wait(timeout=10), 0, first.stderr.read())
+            self.assertEqual(int(first.stdout.read()), len(history.read_bytes().splitlines(keepends=True)[0]))
+        rows = [json.loads(row) for row in history.read_text().splitlines()]
+        self.assertEqual([row["at"] for row in rows], ["first", "second"])
+        self.assertEqual(json.loads((out / "latest.json").read_text())["at"], "second")
+
+    def test_world_writable_output_is_refused_before_api_reads(self):
+        out = self.root / ".merglbot/codeql-conflict"
+        for directory, run in ((out, self.run_scheduled), (self.output, self.run_scanner)):
+            with self.subTest(directory=directory):
+                directory.mkdir(parents=True)
+                directory.chmod(0o777)
+                result = run()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("unsafe_report_directory", result.stderr)
+                self.assertEqual(self.calls_made(), [])
+
+    def test_writable_ancestor_rejected_but_trusted_sticky_ancestor_allowed(self):
+        ancestor = self.root / ".merglbot"
+        ancestor.mkdir()
+        output = ancestor / "codeql-conflict"
+        output.mkdir(mode=0o700)
+        ancestor.chmod(0o777)
+        result = self.run_scheduled()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unsafe_report_ancestor", result.stderr)
+        self.assertEqual(self.calls_made(), [])
+        ancestor.chmod(0o1777)
+        result = self.run_scheduled()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((output / "latest.json").is_file())
+
+    def test_unjournaled_complete_orphan_row_refuses_to_publish(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        first = self.publish_fixture(out, "first")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        latest = out / "latest.json"
+        history = out / "history.jsonl"
+        before = latest.read_bytes()
+        with history.open("a") as stream:
+            stream.write(json.dumps({"at": "orphan", "status": "OK", "swept": 1, "active": 1,
+                                     "conflicts": [], "unswept": 0}) + "\n")
+        retained = history.read_bytes()
+        result = self.publish_fixture(out, "retry")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("report_history_mismatch", result.stderr)
+        self.assertEqual(history.read_bytes(), retained)
+        self.assertEqual(latest.read_bytes(), before)
+
+    def test_recovery_syncs_rolled_back_history_even_if_the_size_already_matches(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        first = self.publish_fixture(out, "first")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        initial = (out / "history.jsonl").read_bytes()
+        crash = self.root / "crash.rb"
+        crash.write_text("""
+File.singleton_class.prepend(Module.new do
+  def rename(before, after)
+    Process.kill('KILL', Process.pid) if after == 'latest.json'
+    super
+  end
+end)
+""")
+        self.assertEqual(self.publish_fixture(out, "failed", crash).returncode, -9)
+        fsync_failure = self.root / "fsync-failure.rb"
+        fsync_failure.write_text("""
+File.prepend(Module.new do
+  def fsync
+    raise 'fixture_history_fsync_failure' if path == 'history.jsonl'
+    super
+  end
+end)
+""")
+        for attempt in ("first-recovery", "second-recovery"):
+            with self.subTest(attempt=attempt):
+                result = self.publish_fixture(out, attempt, fsync_failure)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("fixture_history_fsync_failure", result.stderr)
+                self.assertTrue((out / ".report-journal").exists())
+                self.assertEqual((out / "history.jsonl").read_bytes(), initial)
+        clean = self.publish_fixture(out, "complete")
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        self.assertFalse((out / ".report-journal").exists())
+
+    def test_relative_path_entry_cannot_replace_report_interpreter(self):
+        out = self.root / ".merglbot/codeql-conflict"
+        out.mkdir(parents=True)
+        ruby = out / "ruby"
+        ruby.write_text("#!/bin/sh\n: > intercepted\nexit 0\n")
+        ruby.chmod(0o700)
+        args, env = self.scheduled_command()
+        env["PATH"] = "." + os.pathsep + env["PATH"]
+        result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((out / "intercepted").exists())
+        self.assertEqual(json.loads((out / "latest.json").read_text()), json.loads(result.stdout))
+
     def test_piped_conflict_json_matches_durable_report(self):
         result = self.run_scanner(fixture_mode="real_conflict", large_report=True)
         self.assertEqual(result.returncode, 2, result.stderr)
@@ -221,24 +899,109 @@ else:
         self.assertEqual(json.loads(result.stdout), expected)
         self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 1)
 
-    def test_closed_output_reader_preserves_conflict_status(self):
+    def test_regular_stdout_file_retries_short_writes_and_fails_on_no_progress(self):
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked):
+                preload = self.root / "short-write.cjs"
+                preload.write_text("""
+const fs = require('node:fs');
+const write = fs.writeSync;
+let partial = false;
+fs.writeSync = function(fd, bytes, offset, length, position) {
+  if (fd !== 1) return write.apply(this, arguments);
+  if (!partial) {
+    partial = true;
+    return write(fd, bytes, offset, Math.floor(length / 2), position);
+  }
+  return BLOCKED ? 0 : write.apply(this, arguments);
+};
+require('node:module').syncBuiltinESMExports();
+""".replace("BLOCKED", str(blocked).lower()))
+                redirected = self.root / "redirected.json"
+                with redirected.open("wb") as output:
+                    result = self.run_scanner(stdout=output, preload=preload)
+                self.assertEqual(result.returncode, int(blocked), result.stderr)
+
+                report = json.loads((self.output / "latest.json").read_bytes())
+                history = self.output / "history.jsonl"
+                self.assertEqual(report["status"], "OK")
+                self.assertEqual(json.loads(history.read_text().splitlines()[-1])["status"], "OK")
+                if blocked:
+                    self.assertTrue(redirected.read_bytes().startswith(b'{"at":'))
+                    with self.assertRaises(json.JSONDecodeError):
+                        json.loads(redirected.read_bytes())
+                else:
+                    self.assertTrue(redirected.read_bytes().endswith(b"\n"), "truncated JSON")
+                    self.assertEqual(json.loads(redirected.read_bytes()), report)
+                self.assertEqual(report["history_end_offset"], str(history.stat().st_size))
+
+    def test_open_nonreading_pipes_have_a_bounded_drain(self):
+        for destination in ("stdout", "stderr"):
+            with self.subTest(destination=destination):
+                read_fd, write_fd = os.pipe()
+                try:
+                    with os.fdopen(write_fd, "wb") as pipe:
+                        os.set_blocking(pipe.fileno(), False)
+                        with self.assertRaises(BlockingIOError):
+                            for _ in range(1024):
+                                os.write(pipe.fileno(), b"x" * 4096)
+                        result = self.run_scanner(fixture_mode="real_conflict", large_report=True,
+                                                  quiet=False, **{destination: pipe})
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    report = json.loads((self.output / "latest.json").read_text())
+                    self.assertEqual(report["status"], "CONFLICT")
+                    if destination == "stderr":
+                        self.assertEqual(json.loads(result.stdout), report)
+                finally:
+                    os.close(read_fd)
+        self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 2)
+
+    def test_partial_json_delivery_returns_error_and_keeps_durable_ok_report(self):
+        preload = self.root / "large-ok-report.cjs"
+        preload.write_text("""
+const stringify = JSON.stringify;
+JSON.stringify = (value, ...args) => {
+  if (value?.status === 'OK' && value.finished_at) {
+    return stringify({ ...value, fixture_padding: 'x'.repeat(2 * 1024 * 1024) }, ...args);
+  }
+  return stringify(value, ...args);
+};
+""")
+        args, env = self.scheduled_command(preload=preload)
+        with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                self.assertTrue(select.select([process.stdout], [], [], 12)[0])
+                prefix = os.read(process.stdout.fileno(), 4096)
+                self.assertTrue(prefix.startswith(b'{"at":'))
+                process.stdout.close()
+                self.assertEqual(process.wait(timeout=10), 1, process.stderr.read())
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        out = self.root / ".merglbot/codeql-conflict"
+        report = json.loads((out / "latest.json").read_text())
+        self.assertEqual(report["status"], "OK")
+        self.assertGreater(len(report["fixture_padding"]), len(prefix))
+        self.assertEqual(json.loads((out / "history.jsonl").read_text())["status"], "OK")
+
+    def test_closed_output_reader_keeps_durable_conflict_status(self):
         read_fd, write_fd = os.pipe()
         os.close(read_fd)
         with os.fdopen(write_fd, "wb") as pipe:
             result = self.run_scanner(fixture_mode="real_conflict", stdout=pipe, quiet=False)
-        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("CONFLICT", result.stderr)
         self.assertNotIn("EPIPE", result.stderr)
         self.assertEqual(json.loads((self.output / "latest.json").read_text())["status"], "CONFLICT")
 
     def test_closed_report_reader_preserves_clean_and_unavailable_status_in_quiet_mode(self):
-        for has_access, status, name in ((False, 1, "ERROR"), (True, 0, "OK")):
-            with self.subTest(status=status):
+        for has_access, name in ((False, "ERROR"), (True, "OK")):
+            with self.subTest(report_status=name):
                 read_fd, write_fd = os.pipe()
                 os.close(read_fd)
                 with os.fdopen(write_fd, "wb") as pipe:
                     result = self.run_scanner(token=has_access, stdout=pipe)
-                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual(result.stderr, "")
                 self.assertEqual(json.loads((self.output / "latest.json").read_text())["status"], name)
                 if not has_access:
@@ -274,7 +1037,7 @@ else:
         self.assertTrue((self.output / "latest.json").exists())
         self.assertFalse((self.root / ".merglbot/codeql-conflict/latest.json").exists())
         self.assertEqual(json.loads(self.proof.read_text()), {
-            "fallback_empty": True, "prompt_disabled": True, "isolated_config": True,
+            "fallback_empty": True, "prompt_disabled": True, "isolated_config": True, "absolute_config": True,
         })
 
     def test_existing_scheduled_mode_still_uses_its_own_output_and_discovery(self):

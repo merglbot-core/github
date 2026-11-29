@@ -56,12 +56,376 @@ def probe(body)
   { triggers: triggers, step_uses: step_uses, job_uses: job_uses }
 end
 
-begin
-  body = $stdin.read(1_000_001)
-  raise 'workflow_too_large' if body.bytesize > 1_000_000
+# Shared with the scanner so an installation still needs only its existing two files.
+module ReportPublication
+  LATEST = 'latest.json'
+  HISTORY = 'history.jsonl'
+  LOCK = '.report.lock'
+  JOURNAL = '.report-journal'
+  JOURNAL_STAGE = '.report-journal.pending'
+  LATEST_STAGE = '.report-latest.pending'
+  HISTORY_END_OFFSET = 'history_end_offset'
+  MAX_BYTES = 64 * 1024 * 1024
+  OPEN_SAFE = File::NOFOLLOW | File::NONBLOCK
+  # Darwin sys/acl.h: write/add, delete, append, delete_child, metadata, ACL and owner.
+  ACL_MUTATION_MASK = [2, 4, 5, 6, 8, 10, 12, 13].reduce(0) { |mask, bit| mask | (1 << bit) }
 
-  puts JSON.generate(probe(body))
-rescue StandardError
-  puts JSON.generate(error: 'workflow_unparseable')
+  module_function
+
+  def macos_acl
+    @macos_acl ||= begin
+      require 'fiddle/import'
+
+      Module.new do
+        extend Fiddle::Importer
+        dlload Fiddle::Handle::DEFAULT
+        extern 'void* acl_get_link_np(const char*, int)'
+        extern 'int acl_valid(void*)'
+        extern 'int acl_get_entry(void*, int, void*)'
+        extern 'int acl_get_tag_type(void*, void*)'
+        extern 'int acl_get_permset_mask_np(void*, void*)'
+        extern 'int acl_free(void*)'
+      end
+    end
+  end
+
+  def assert_safe_acl(paths)
+    return unless RUBY_PLATFORM.include?('darwin')
+
+    api = macos_acl
+    entry = Fiddle::Pointer.malloc(Fiddle::SIZEOF_VOIDP, Fiddle::RUBY_FREE)
+    tag = Fiddle::Pointer.malloc(Fiddle::SIZEOF_INT, Fiddle::RUBY_FREE)
+    permissions = Fiddle::Pointer.malloc(8, Fiddle::RUBY_FREE)
+    paths.each do |path|
+      acl = api.acl_get_link_np(path, 0x100) # ACL_TYPE_EXTENDED
+      if acl.null?
+        # Darwin also returns ENOENT for a missing path. Verify the object still exists.
+        raise 'report_acl_unverified' unless Fiddle.last_error == Errno::ENOENT::Errno
+
+        File.lstat(path)
+        next
+      end
+
+      begin
+        raise 'report_acl_unverified' unless api.acl_valid(acl).zero?
+
+        entry_id = 0 # ACL_FIRST_ENTRY
+        loop do
+          unless api.acl_get_entry(acl, entry_id, entry).zero?
+            raise 'report_acl_unverified' unless Fiddle.last_error == Errno::EINVAL::Errno
+
+            break # End of a validated Darwin ACL.
+          end
+          raise 'report_acl_unverified' unless api.acl_get_tag_type(entry.ptr, tag).zero?
+
+          case tag[0, Fiddle::SIZEOF_INT].unpack1('i!')
+          when 1 # ACL_EXTENDED_ALLOW
+            raise 'report_acl_unverified' unless api.acl_get_permset_mask_np(entry.ptr, permissions).zero?
+            raise 'unsafe_report_acl' unless (permissions[0, 8].unpack1('Q') & ACL_MUTATION_MASK).zero?
+          when 2 # ACL_EXTENDED_DENY
+            # A denial cannot grant permission beyond the mode bits.
+          else
+            raise 'report_acl_unverified'
+          end
+
+          entry_id = -1 # ACL_NEXT_ENTRY
+        end
+      ensure
+        api.acl_free(acl)
+      end
+    end
+  end
+
+  def inode(stat)
+    stat && [stat.dev, stat.ino]
+  end
+
+  def checked_stat(path)
+    stat = File.lstat(path)
+    unless stat.file? && stat.nlink == 1 && stat.uid == Process.euid && (stat.mode & 0o022).zero?
+      raise 'unsafe_report_file'
+    end
+
+    stat
+  rescue Errno::ENOENT
+    nil
+  end
+
+  def assert_directory(path, expected)
+    [File.lstat('.'), File.lstat(path)].each do |stat|
+      unless stat.directory? && inode(stat) == expected && stat.uid == Process.euid && (stat.mode & 0o022).zero?
+        raise 'report_directory_changed'
+      end
+    end
+    paths = [path]
+    ancestor = File.dirname(path)
+    loop do
+      stat = File.lstat(ancestor)
+      unless stat.directory? && [0, Process.euid].include?(stat.uid) &&
+             ((stat.mode & 0o022).zero? || (stat.mode & 0o1000).positive?)
+        raise 'unsafe_report_ancestor'
+      end
+      paths << ancestor
+      parent = File.dirname(ancestor)
+      break if parent == ancestor
+
+      ancestor = parent
+    end
+    [LATEST, HISTORY, LOCK, JOURNAL, JOURNAL_STAGE, LATEST_STAGE].each do |file|
+      paths << File.join(path, file) if checked_stat(file)
+    end
+    assert_safe_acl(paths)
+  end
+
+  def sync_directory
+    File.open('.', File::RDONLY, &:fsync)
+  end
+
+  def bounded(bytes)
+    raise 'report_too_large' if bytes.bytesize > MAX_BYTES
+
+    bytes
+  end
+
+  def read_report_file(path, expected)
+    File.open(path, File::RDONLY | OPEN_SAFE) do |file|
+      raise 'report_files_changed' unless inode(file.stat) == inode(expected)
+
+      bounded(file.read(MAX_BYTES + 1) || '')
+    end
+  end
+
+  def durable_stage(path, bytes)
+    bounded(bytes)
+    File.open(path, File::WRONLY | File::CREAT | File::EXCL | OPEN_SAFE, 0o600) do |file|
+      raise 'report_write_incomplete' unless file.write(bytes) == bytes.bytesize
+      file.flush
+      file.fsync
+      inode(file.stat)
+    end
+  end
+
+  def remove_if_present(path)
+    File.unlink(path) if checked_stat(path)
+  end
+
+  def verify_tail(history, end_offset)
+    return if end_offset.zero?
+
+    start = [0, end_offset - MAX_BYTES - 1].max
+    history.seek(start)
+    length = end_offset - start
+    tail = history.read(length)
+    raise 'invalid_history_tail' unless tail && tail.bytesize == length && tail.end_with?("\n")
+
+    row_end = tail.bytesize - 1
+    separator = row_end.positive? ? tail.rindex("\n", row_end - 1) : nil
+    raise 'invalid_history_tail' if start.positive? && separator.nil?
+
+    row = JSON.parse(bounded(tail.byteslice((separator || -1) + 1..row_end)))
+    raise 'invalid_history_tail' unless row.is_a?(Hash) && row['at'].is_a?(String) && !row['at'].empty?
+
+    row
+  rescue JSON::ParserError
+    raise 'invalid_history_tail'
+  end
+
+  def report_history_row(report)
+    {
+      'at' => report.fetch('at'), 'status' => report.fetch('status'),
+      'swept' => report.fetch('repos_swept'), 'active' => report.fetch('repos_active'),
+      'conflicts' => report.fetch('conflicts').map { |conflict| conflict.fetch('repo') },
+      'unswept' => report.fetch('unswept').length
+    }
+  end
+
+  def verify_alignment(history, end_offset = history.size, require_offset: false)
+    tail = verify_tail(history, end_offset)
+    latest_stat = checked_stat(LATEST)
+    latest = latest_stat && JSON.parse(read_report_file(LATEST, latest_stat))
+    expected = latest && report_history_row(latest)
+    raise 'report_history_mismatch' unless tail == expected
+    if latest && (require_offset || latest.key?(HISTORY_END_OFFSET))
+      raise 'report_history_mismatch' unless latest[HISTORY_END_OFFSET] == end_offset.to_s
+    end
+
+    latest
+  rescue JSON::ParserError, KeyError, TypeError, NoMethodError
+    raise 'report_history_mismatch'
+  end
+
+  def history_prefix_sha256(history, length)
+    require 'digest'
+
+    digest = Digest::SHA256.new
+    history.seek(0)
+    until length.zero?
+      chunk = history.read([length, 64 * 1024].min)
+      raise 'report_history_changed' unless chunk && !chunk.empty?
+
+      digest.update(chunk)
+      length -= chunk.bytesize
+    end
+    digest.hexdigest
+  end
+
+  def verify_staged_report(record, end_offset, row)
+    staged_stat = checked_stat(LATEST_STAGE)
+    unless staged_stat && inode(staged_stat) == record.fetch('new_latest')
+      raise 'report_transaction_unverified'
+    end
+
+    staged = JSON.parse(read_report_file(LATEST_STAGE, staged_stat))
+    unless staged[HISTORY_END_OFFSET] == end_offset.to_s &&
+           (JSON.generate(report_history_row(staged)) + "\n").b == row
+      raise 'report_transaction_unverified'
+    end
+  rescue JSON::ParserError, KeyError, TypeError, NoMethodError
+    raise 'report_transaction_unverified'
+  end
+
+  def recover(history)
+    journal_stat = checked_stat(JOURNAL)
+    return unless journal_stat
+
+    record = JSON.parse(read_report_file(JOURNAL, journal_stat))
+    version = record.fetch('version')
+    offset = record.fetch('offset')
+    row = record.fetch('row').b
+    raise 'invalid_report_journal' unless [1, 2].include?(version) &&
+                                          offset.is_a?(Integer) && offset >= 0 &&
+                                          row.end_with?("\n") && inode(history.stat) == record.fetch('history')
+
+    size = history.size
+    raise 'report_history_changed' unless size.between?(offset, offset + row.bytesize)
+
+    if version == 2
+      prefix = record.fetch('prefix_sha256')
+      raise 'report_history_changed' unless prefix == history_prefix_sha256(history, offset)
+    end
+
+    latest = inode(checked_stat(LATEST))
+    history.seek(offset)
+    appended = history.read(size - offset)
+    if latest == record.fetch('old_latest')
+      # The durable latest records the committed boundary independently
+      # of the journal. With no previous report, only offset zero can be valid.
+      verify_alignment(history, offset, require_offset: true)
+      verify_staged_report(record, offset + row.bytesize, row)
+      raise 'report_history_changed' if version == 1 && !row.start_with?(appended)
+
+      history.truncate(offset) if size > offset
+    elsif latest != record.fetch('new_latest') || appended != row
+      raise 'report_transaction_unverified'
+    end
+    history.flush
+    # A prior recovery may have truncated successfully but failed its fsync.
+    history.fsync
+    verify_alignment(history)
+    sync_directory
+    File.unlink(JOURNAL)
+    sync_directory
+  end
+
+  def publish_transaction(history, report, path, expected)
+    raise 'report_history_changed' unless inode(history.stat) == inode(checked_stat(HISTORY))
+
+    recover(history)
+    old_latest = inode(checked_stat(LATEST))
+    baseline = verify_alignment(history)
+    remove_if_present(LATEST_STAGE)
+    remove_if_present(JOURNAL_STAGE)
+    offset = history.size
+    if baseline && !baseline.key?(HISTORY_END_OFFSET)
+      # Adopt a legacy pair under the lock before creating any new journal.
+      # A crash here leaves the same report and unchanged history on either side of the rename.
+      baseline[HISTORY_END_OFFSET] = offset.to_s
+      adopted = durable_stage(LATEST_STAGE, JSON.pretty_generate(baseline) + "\n")
+      assert_directory(path, expected)
+      unless inode(checked_stat(HISTORY)) == inode(history.stat) && inode(checked_stat(LATEST)) == old_latest
+        raise 'report_files_changed'
+      end
+
+      File.rename(LATEST_STAGE, LATEST)
+      sync_directory
+      old_latest = adopted
+    end
+    row = bounded(JSON.generate(report_history_row(report)) + "\n")
+    end_offset = offset + row.bytesize
+    report[HISTORY_END_OFFSET] = end_offset.to_s
+    new_latest = durable_stage(LATEST_STAGE, JSON.pretty_generate(report) + "\n")
+    record = { version: 2, offset: offset, prefix_sha256: history_prefix_sha256(history, offset),
+               row: row, history: inode(history.stat),
+               old_latest: old_latest, new_latest: new_latest }
+    durable_stage(JOURNAL_STAGE, JSON.generate(record))
+    File.rename(JOURNAL_STAGE, JOURNAL)
+    sync_directory
+    begin
+      raise 'report_write_incomplete' unless history.write(row) == row.bytesize
+      history.flush
+      history.fsync
+      raise 'report_history_changed' unless history.size == end_offset
+      assert_directory(path, expected)
+      unless inode(checked_stat(HISTORY)) == record[:history] && inode(checked_stat(LATEST)) == old_latest
+        raise 'report_files_changed'
+      end
+
+      File.rename(LATEST_STAGE, LATEST)
+      sync_directory
+    rescue StandardError
+      history.flush
+      recover(history)
+      raise
+    end
+    File.unlink(JOURNAL)
+    sync_directory
+    end_offset
+  end
+
+  def publish(report, path, expected)
+    assert_directory(path, expected)
+    File.open(LOCK, File::RDWR | File::CREAT | OPEN_SAFE, 0o600) do |lock|
+      raise 'report_lock_changed' unless inode(lock.stat) == inode(checked_stat(LOCK))
+
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+      until lock.flock(File::LOCK_EX | File::LOCK_NB)
+        raise 'report_publication_busy' if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
+        sleep(0.025)
+      end
+      assert_directory(path, expected)
+      raise 'report_lock_changed' unless inode(lock.stat) == inode(checked_stat(LOCK))
+
+      checked_stat(HISTORY)
+      File.open(HISTORY, File::RDWR | File::APPEND | File::CREAT | OPEN_SAFE, 0o600) do |history|
+        history.binmode
+        publish_transaction(history, report, path, expected)
+      end
+    end
+  end
+end
+
+begin
+  mode = ARGV.shift || 'workflow'
+  if mode == 'check-acl'
+    ReportPublication.assert_safe_acl(ARGV)
+  elsif mode == 'publish'
+    body = ReportPublication.bounded($stdin.read(ReportPublication::MAX_BYTES + 1) || '')
+
+    path, device, ino = ARGV
+    puts ReportPublication.publish(JSON.parse(body), path, [Integer(device), Integer(ino)])
+  else
+    body = $stdin.read(1_000_001)
+    raise 'workflow_too_large' if body.bytesize > 1_000_000
+
+    puts JSON.generate(probe(body))
+  end
+rescue StandardError => error
+  if %w[publish check-acl].include?(mode)
+    category = error.message.match?(/\A[a-z_]+\z/) ? error.message : 'report_publication_failed'
+    warn category
+  else
+    puts JSON.generate(error: 'workflow_unparseable')
+  end
   exit 1
 end
