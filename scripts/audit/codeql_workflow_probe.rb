@@ -274,14 +274,16 @@ module ReportPublication
     digest.hexdigest
   end
 
-  def verify_staged_report(record, end_offset, row)
+  def verify_staged_report(record, end_offset, row, require_offset:)
     staged_stat = checked_stat(LATEST_STAGE)
     unless staged_stat && inode(staged_stat) == record.fetch('new_latest')
       raise 'report_transaction_unverified'
     end
 
     staged = JSON.parse(read_report_file(LATEST_STAGE, staged_stat))
-    unless staged[HISTORY_END_OFFSET] == end_offset.to_s &&
+    offset_valid = staged[HISTORY_END_OFFSET] == end_offset.to_s ||
+                   (!require_offset && !staged.key?(HISTORY_END_OFFSET))
+    unless offset_valid &&
            (JSON.generate(report_history_row(staged)) + "\n").b == row
       raise 'report_transaction_unverified'
     end
@@ -315,10 +317,13 @@ module ReportPublication
     if latest == record.fetch('old_latest')
       # A legacy latest without an offset can corroborate an intact history
       # tail. Truncation always requires a recorded boundary.
-      verify_alignment(history, offset, require_offset: version == 2 || size > offset)
+      require_offset = version == 2 || size > offset
+      verify_alignment(history, offset, require_offset: require_offset)
       # A missing stage may be discarded when the committed history is intact
       # and no bytes need to be removed.
-      verify_staged_report(record, offset + row.bytesize, row) if size > offset || checked_stat(LATEST_STAGE)
+      if size > offset || checked_stat(LATEST_STAGE)
+        verify_staged_report(record, offset + row.bytesize, row, require_offset: require_offset)
+      end
       raise 'report_history_changed' if version == 1 && !row.start_with?(appended)
 
       history.truncate(offset) if size > offset
@@ -328,7 +333,7 @@ module ReportPublication
     history.flush
     # A prior recovery may have truncated successfully but failed its fsync.
     history.fsync
-    verify_alignment(history)
+    verify_alignment(history, require_offset: version == 2)
     sync_directory
     File.unlink(JOURNAL)
     sync_directory

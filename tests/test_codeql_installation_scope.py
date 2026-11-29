@@ -654,6 +654,34 @@ end)
                                   for line in (out / "history.jsonl").read_text().splitlines()], expected)
                 self.assertEqual(json.loads((out / "latest.json").read_text())["at"], "last")
 
+    def test_version_two_keeps_journal_when_committed_boundary_is_missing(self):
+        out = self.root / "committed"
+        out.mkdir()
+        self.assertEqual(self.publish_fixture(out, "first").returncode, 0)
+        preload = self.root / "stop-after-commit.rb"
+        preload.write_text("""
+File.singleton_class.prepend(Module.new do
+  def rename(before, after)
+    super
+    Process.kill('KILL', Process.pid) if after == 'latest.json'
+  end
+end)
+""")
+        interrupted = self.publish_fixture(out, "interrupted", preload)
+        self.assertEqual(interrupted.returncode, -9, interrupted.stderr)
+        latest, history, journal = (out / name for name in ("latest.json", "history.jsonl", ".report-journal"))
+        self.assertTrue(journal.is_file())
+        committed = json.loads(latest.read_bytes())
+        self.assertEqual(committed["at"], "interrupted")
+        committed.pop("history_end_offset")
+        latest.write_text(json.dumps(committed))
+        files = [latest, history, journal]
+        before = [path.read_bytes() for path in files]
+        refused = self.publish_fixture(out, "retried")
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("report_history_mismatch", refused.stderr)
+        self.assertEqual([path.read_bytes() for path in files], before)
+
     def test_failed_rollback_leaves_recoverable_journal(self):
         out = self.root / "publisher"
         out.mkdir()
@@ -786,6 +814,10 @@ end)
                 legacy = json.loads(latest.read_bytes())
                 legacy.pop("history_end_offset")
                 latest.write_text(json.dumps(legacy))
+                stage = out / ".report-latest.pending"
+                staged = json.loads(stage.read_bytes())
+                staged.pop("history_end_offset")
+                stage.write_text(json.dumps(staged))
                 record = json.loads(journal.read_bytes())
                 record["version"] = 1
                 record.pop("prefix_sha256")
