@@ -42,32 +42,30 @@ const ANALYZE_ACTION = /^github\/codeql-action\/analyze@/i;
 const INIT_ACTION = /^github\/codeql-action\/init@/i;
 const REPOSITORY_NAME = /^[A-Za-z0-9_.-]{1,100}$/;
 
-const args = process.argv.slice(2);
-const wantJson = args.includes('--json');
-const quiet = args.includes('--quiet');
-const onlyOrgs = [];
-let scopeFile, isolatedOutput;
-for (let i = 0; i < args.length; i++) {
-  const arg = args[i];
-  if (arg === '--json' || arg === '--quiet') continue;
-  if (!['--org', '--installation-scope', '--output-dir'].includes(arg)
-      || !args[i + 1] || args[i + 1].startsWith('--')) {
-    throw new Error('invalid_arguments');
+function parseArguments(args) {
+  const onlyOrgs = [];
+  let scopeFile, isolatedOutput;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--json' || arg === '--quiet') continue;
+    if (!['--org', '--installation-scope', '--output-dir'].includes(arg)
+        || !args[i + 1] || args[i + 1].startsWith('--')) return null;
+    const value = args[++i];
+    if (arg === '--org') onlyOrgs.push(value.toLowerCase());
+    if (arg === '--installation-scope') {
+      if (scopeFile) return null;
+      scopeFile = value;
+    }
+    if (arg === '--output-dir') {
+      if (isolatedOutput) return null;
+      isolatedOutput = value;
+    }
   }
-  const value = args[++i];
-  if (arg === '--org') onlyOrgs.push(value.toLowerCase());
-  if (arg === '--installation-scope') {
-    if (scopeFile) throw new Error('invalid_arguments');
-    scopeFile = value;
-  }
-  if (arg === '--output-dir') {
-    if (isolatedOutput) throw new Error('invalid_arguments');
-    isolatedOutput = value;
-  }
+  if (Boolean(scopeFile) !== Boolean(isolatedOutput) || scopeFile && onlyOrgs.length) return null;
+  return { onlyOrgs, scopeFile, isolatedOutput, wantJson: args.includes('--json'), quiet: args.includes('--quiet') };
 }
-if (Boolean(scopeFile) !== Boolean(isolatedOutput) || scopeFile && onlyOrgs.length) {
-  throw new Error('invalid_arguments');
-}
+const options = parseArguments(process.argv.slice(2));
+const { onlyOrgs, scopeFile, isolatedOutput, wantJson, quiet } = options ?? {};
 const SCHEDULED_DIR = join(homedir(), '.merglbot', 'codeql-conflict');
 const OUT_DIR = isolatedOutput ? resolve(isolatedOutput) : SCHEDULED_DIR;
 function canonicalDestination(path) {
@@ -148,7 +146,12 @@ function readScopeBytes() {
       if (count === 0) break;
       length += count;
     }
-    if (length > SCOPE_MAX_BYTES) throw new Error('invalid_installation_scope');
+    const afterRead = fstatSync(fd, { bigint: true });
+    if (length > SCOPE_MAX_BYTES || BigInt(length) !== opened.size || afterRead.size !== opened.size
+        || afterRead.mtimeNs !== opened.mtimeNs || afterRead.ctimeNs !== opened.ctimeNs
+        || !sameInode(opened, fileIdentity(scopeFile))) {
+      throw new Error('invalid_installation_scope');
+    }
     return bytes.subarray(0, length);
   } finally {
     closeSync(fd);
@@ -523,7 +526,13 @@ function publishReport() {
 
 function writeStream(stream, text) {
   if (stream.destroyed) return Promise.resolve(text.length === 0);
-  return new Promise(resolve => stream.write(text, error => resolve(!error)));
+  return new Promise(resolve => {
+    try {
+      stream.write(text, error => resolve(!error));
+    } catch {
+      resolve(false);
+    }
+  });
 }
 
 function writeStdout(text) {
@@ -545,11 +554,14 @@ function writeStdout(text) {
   }
 }
 
-async function deliverOutput(text) {
+async function deliverOutput(text, diagnostic = '') {
   // A reader that stops consuming a pipe must not keep the completed scan alive.
   const deadline = setTimeout(() => process.exit(1), 4000);
   try {
-    const [delivered] = await Promise.all([writeStdout(text), writeStream(process.stderr, '')]);
+    const [delivered] = await Promise.all([
+      text === null || writeStdout(text),
+      writeStream(process.stderr, diagnostic),
+    ]);
     if (!delivered) process.exitCode = 1;
   } finally {
     clearTimeout(deadline);
@@ -560,7 +572,7 @@ function failPreflight(error) {
   process.exitCode = 1;
   if (scopeStderrAllowed()) {
     const category = /^[a-z_]+$/.test(error.message) ? error.message : 'scan_preflight_failed';
-    process.stderr.write(`codeql-conflict-scan: ${category}\n`);
+    return deliverOutput(null, `codeql-conflict-scan: ${category}\n`);
   }
 }
 
@@ -578,8 +590,7 @@ async function run() {
     }
     validateOutputIsolation();
   } catch (error) {
-    failPreflight(error);
-    return;
+    return failPreflight(error);
   }
 
   try {
@@ -598,13 +609,15 @@ async function run() {
   }
   try {
     assertScopeOutsideReports();
+    if (scopeFile && !scopeBytes.equals(readScopeBytes())) throw new Error('invalid_installation_scope');
     checkScopeStream(1, 'stdout');
     checkScopeStream(2, 'stderr');
   } catch (error) {
-    failPreflight(error);
-    return;
+    return failPreflight(error);
   }
   await deliverOutput(publishReport());
 }
 
-await run();
+// With malformed arguments the scope path is not authoritative, so neither stream is safe to write.
+if (options) await run();
+else process.exitCode = 1;

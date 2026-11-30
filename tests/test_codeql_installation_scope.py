@@ -42,6 +42,11 @@ Path(os.environ['GH_PROOF']).write_text(json.dumps({
 path = args[1]
 mode = os.environ.get('GH_FIXTURE_MODE')
 if path.startswith('installation/repositories?'):
+    if mode in ('scope_edited', 'scope_grown'):
+        scope = Path(os.environ['GH_SCOPE_FIXTURE'])
+        before = scope.read_bytes()
+        scope.write_bytes(before.replace(b'example', b'changed') if mode == 'scope_edited'
+                          else before.ljust(65537, b' '))
     repo_id = 18 if mode == 'mismatch' else 17
     repos = [{'id': repo_id, 'name': 'example', 'full_name': 'merglbot-core/example',
               'archived': False, 'disabled': False}]
@@ -194,7 +199,7 @@ else:
         env = os.environ.copy()
         env.update({"HOME": str(self.root), "PATH": f"{self.bin}:{env['PATH']}",
                     "GH_CALLS": str(self.calls), "GH_PROOF": str(self.proof),
-                    "GITHUB_TOKEN": "fixture-only"})
+                    "GH_SCOPE_FIXTURE": str(self.scope), "GITHUB_TOKEN": "fixture-only"})
         env.pop("GH_HOST", None)
         if token:
             env["GH_TOKEN"] = "fixture-only"
@@ -212,6 +217,55 @@ else:
         if quiet:
             args.append("--quiet")
         return subprocess.run(args, env=env, stdout=stdout, stderr=stderr, text=True, timeout=15, check=False)
+
+    def test_scope_content_must_still_match_after_collection(self):
+        for mode in ("scope_edited", "scope_grown"):
+            with self.subTest(mode=mode):
+                self.scope.write_text(json.dumps({
+                    "version": 1, "organization": "merglbot-core",
+                    "repositories": [{"id": 17, "name": "example"}],
+                }))
+                before = self.scope.stat()
+                calls_before = len(self.calls_made())
+                result = self.run_scanner(fixture_mode=mode)
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertIn("invalid_installation_scope", result.stderr)
+                self.assertFalse(self.output.exists())
+                self.assertGreater(len(self.calls_made()), calls_before)
+                after = self.scope.stat()
+                self.assertEqual(after.st_ino, before.st_ino)
+                self.assertEqual(after.st_size, before.st_size if mode == "scope_edited" else 65537)
+
+    def test_malformed_arguments_fail_before_writing_to_streams(self):
+        for args in (["--installation-scope", str(self.scope)], ["--unknown"]):
+            with self.subTest(args=args):
+                env = dict(os.environ, HOME=str(self.root), PATH=f"{self.bin}:{os.environ['PATH']}",
+                           GH_CALLS=str(self.calls))
+                result = subprocess.run(["node", str(SCRIPT), *args], env=env,
+                                        capture_output=True, text=True, timeout=8, check=False)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", ""))
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.calls_made(), [])
+
+    def test_preflight_diagnostic_uses_bounded_output_delivery(self):
+        preload = self.root / "backpressured-diagnostic.cjs"
+        observed = self.root / "diagnostic-attempted"
+        preload.write_text("""
+const fs = require('node:fs');
+const write = process.stderr.write.bind(process.stderr);
+process.stderr.write = (chunk, ...args) => {
+  if (!String(chunk).startsWith('codeql-conflict-scan:')) return write(chunk, ...args);
+  fs.writeFileSync(FIXTURE, 'attempted');
+  // Keep the event loop alive while simulating a diagnostic that never drains.
+  setTimeout(() => process.exit(42), 6000);
+  return false;
+};
+""".replace("FIXTURE", json.dumps(str(observed))))
+        result = self.run_scanner(preload=preload, scope_argument=str(self.root / "absent.json"))
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertEqual(observed.read_text(), "attempted")
+        self.assertEqual(self.calls_made(), [])
+        self.assertFalse(self.output.exists())
 
     def test_scope_argument_components_are_resolved_by_the_filesystem(self):
         target = self.root / "target"

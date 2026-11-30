@@ -25,7 +25,9 @@ symlink aliases; existing symlinked report files are refused. No token
 value belongs in the scope file or command arguments.
 The scope must be an existing regular file of at most 64 KiB. Keep it separate
 from the scheduled and isolated report files and from both output streams.
-Replacing the scope file during a scan aborts report publication. Run the scan again after the replacement is complete.
+Replacing the scope file or changing its contents during a scan aborts report
+publication. Run the scan again after the change is complete. A malformed
+command line exits with status 1 without writing to either output stream.
 
 Before scanning, the tool refuses a missing `GH_TOKEN`, queries the
 installation-only `/installation/repositories` endpoint, and requires its
