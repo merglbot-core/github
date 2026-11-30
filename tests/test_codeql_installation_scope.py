@@ -345,7 +345,7 @@ else:
         for name in ("latest.json", "history.jsonl", ".report-journal"):
             self.assertFalse((self.output / name).exists())
 
-    def test_promotion_rechecks_scope_after_reading_staged_report(self):
+    def test_promotion_verifies_journal_scope_and_configured_directory_in_order(self):
         self.output.mkdir()
         trace = self.output / "validation-order"
         preload = self.root / "validation-order.rb"
@@ -354,8 +354,11 @@ TracePoint.new(:call, :return) do |event|
   next unless defined?(ReportPublication) && ReportPublication.equal?(event.self)
 
   name = event.method_id
-  if event.event == :return && %i[recovery_tail verify_report_payload assert_scope_snapshot].include?(name)
+  if event.event == :return && %i[recovery_tail verify_report_payload assert_scope_snapshot assert_destination].include?(name)
     File.open('validation-order', 'a') { |log| log.puts(name) }
+  elsif event.event == :return && name == :verify_journal_payload
+    path = event.binding.local_variable_get(:path)
+    File.open('validation-order', 'a') { |log| log.puts("verify_journal #{path}") }
   elsif event.event == :call && name == :rename_durably && event.binding.local_variable_get(:destination) == 'latest.json'
     File.open('validation-order', 'a') { |log| log.puts('promote_latest') }
   end
@@ -366,8 +369,13 @@ end.enable
         result = subprocess.run(args, cwd=self.output, input=self.report_input(self.report_time("first")),
                                 capture_output=True, text=True, timeout=10, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(trace.read_text().splitlines()[-4:],
-                         ["recovery_tail", "verify_report_payload", "assert_scope_snapshot", "promote_latest"])
+        events = trace.read_text().splitlines()
+        journal_checks = [event for event in events if event.startswith("verify_journal ")]
+        self.assertEqual(journal_checks, ["verify_journal .report-journal.pending", "verify_journal .report-journal"])
+        self.assertLess(events.index("verify_journal .report-journal"), events.index("recovery_tail"))
+        self.assertEqual(events[-7:], ["recovery_tail", "verify_report_payload", "assert_scope_snapshot",
+                                      "assert_destination", "promote_latest", "assert_destination",
+                                      "assert_destination"])
         latest = json.loads((self.output / "latest.json").read_bytes())
         history, = (self.output / "history.jsonl").read_text().splitlines()
         self.assertEqual(latest["at"], json.loads(history)["at"])

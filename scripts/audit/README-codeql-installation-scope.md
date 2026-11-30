@@ -83,15 +83,19 @@ operator-led recovery.
 2. Verify the existing `latest.json` and final complete row of `history.jsonl`.
    If the pair cannot be verified, restore both files together from the same
    known-good backup. Before continuing, verify that the final history row
-   matches the report and that its recorded offset matches the history size.
+   matches the report, its recorded offset matches the history size, and the
+   report's scan timestamp is at or before the verified host time. Keep
+   publication paused if any check fails. Use a verified backup that meets all
+   three conditions if the current pair remains future-dated.
 3. After confirming the restored or repaired pair is authoritative, archive
    any obsolete `.report-journal`, `.report-journal.pending`, and
    `.report-latest.pending` outside the active output directory. A journal can
    refer to the identities of the previous pair and prevent a restart.
    Resume publication only after verifying the active directory again.
 
-The publisher checks the open history descriptor before writing, stages the
-replacement report and verifies its recorded bytes and history row before promotion. Stdout
+The publisher keeps the verified history revision through journal creation
+and checks the journal bytes before the append. It checks the staged report,
+history row and configured directory before promotion. Stdout
 and stderr must be separate from the scope and all scheduled and isolated
 report files. Failed stdout delivery returns 1 even after the report pair has
 committed. A closed stderr progress reader alone does not change the scan's

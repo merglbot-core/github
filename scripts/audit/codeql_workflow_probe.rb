@@ -183,6 +183,8 @@ module ReportPublication
     return if directory.directory? && inode(directory) == expected && inode(File.stat('.')) == expected
 
     raise 'report_directory_changed'
+  rescue Errno::ENOENT, Errno::ENOTDIR
+    raise 'report_directory_changed'
   end
 
   def assert_report_files_acl
@@ -234,8 +236,14 @@ module ReportPublication
     assert_file_identities({ LOCK => identity }, 'report_lock_changed')
   end
 
-  def remove_journal(expected)
+  def assert_file_revision(path, expected, error)
+    raise error unless file_revision(checked_stat(path)) == expected
+  end
+
+  def remove_journal(expected, journal_revision, destination)
     assert_file_identities(expected)
+    assert_file_revision(JOURNAL, journal_revision, 'report_transaction_unverified')
+    assert_destination(*destination)
     File.unlink(JOURNAL)
     sync_directory
   end
@@ -392,6 +400,17 @@ module ReportPublication
     raise 'report_transaction_unverified'
   end
 
+  def verify_journal_payload(path, identity, expected)
+    stat = checked_stat(path)
+    raise 'report_transaction_unverified' unless stat && inode(stat) == identity
+
+    payload = read_report_file(path, stat, limit: MAX_BYTES + JOURNAL_INTEGRITY_BYTES,
+                               revision_error: 'report_transaction_unverified')
+    raise 'report_transaction_unverified' unless payload.b == expected.b
+
+    file_revision(stat)
+  end
+
   def recovery_tail(history, offset, row, prefix_sha256)
     size = history.size
     raise 'report_history_changed' unless size.between?(offset, offset + row.bytesize)
@@ -405,16 +424,19 @@ module ReportPublication
     appended
   end
 
-  def promote_staged_report(stage_revision, history_revision, bindings, scope)
+  def promote_staged_report(stage_revision, history_revision, bindings, destination, scope, journal_revision: nil)
     assert_scope_snapshot(scope)
     assert_file_identities(bindings, 'report_files_changed')
-    raise 'report_history_changed' unless file_revision(checked_stat(HISTORY)) == history_revision
-    raise 'report_files_changed' unless file_revision(checked_stat(LATEST_STAGE)) == stage_revision
+    assert_file_revision(HISTORY, history_revision, 'report_history_changed')
+    assert_file_revision(LATEST_STAGE, stage_revision, 'report_files_changed')
+    assert_file_revision(JOURNAL, journal_revision, 'report_transaction_unverified') if journal_revision
+    assert_destination(*destination)
 
     rename_durably(LATEST_STAGE, LATEST)
   end
 
-  def recover(history, lock_identity, expected_journal: nil, expected_payload: nil)
+  def recover(history, lock_identity, destination, expected_journal: nil, expected_payload: nil)
+    assert_destination(*destination)
     assert_lock(lock_identity)
     journal_stat = checked_stat(JOURNAL)
     if expected_journal && inode(journal_stat) != expected_journal
@@ -422,7 +444,9 @@ module ReportPublication
     end
     return unless journal_stat
 
-    payload = read_report_file(JOURNAL, journal_stat, limit: MAX_BYTES + JOURNAL_INTEGRITY_BYTES)
+    journal_revision = file_revision(journal_stat)
+    payload = read_report_file(JOURNAL, journal_stat, limit: MAX_BYTES + JOURNAL_INTEGRITY_BYTES,
+                               revision_error: 'report_transaction_unverified')
     raise 'report_transaction_unverified' if expected_payload && payload != expected_payload
 
     record = JSON.parse(payload)
@@ -468,6 +492,8 @@ module ReportPublication
           raise 'report_history_changed'
         end
         assert_file_identities(bindings)
+        assert_file_revision(JOURNAL, journal_revision, 'report_transaction_unverified')
+        assert_destination(*destination)
         history.truncate(offset)
       end
     elsif latest != record.fetch('new_latest') || appended != row || stage
@@ -479,18 +505,21 @@ module ReportPublication
     verify_alignment(history, require_offset: true, latest_stat: latest_stat)
     verify_report_payload(LATEST, latest, latest_size, latest_sha256) unless rolled_back
     sync_directory
-    remove_journal(bindings)
+    remove_journal(bindings, journal_revision, destination)
     rolled_back ? :rolled_back : :committed
   end
 
-  def publish_transaction(history, report, row, path, expected, isolation, scope, lock_identity)
+  def publish_transaction(history, report, row, destination, isolation, scope, lock_identity)
     raise 'report_history_changed' unless inode(history.stat) == inode(checked_stat(HISTORY))
 
-    recover(history, lock_identity)
-    offset = history.size
+    recover(history, lock_identity, destination)
+    history_stat = history.stat
+    baseline_revision = file_revision(history_stat)
+    offset = history_stat.size
     baseline_stat = checked_stat(LATEST)
     old_latest = inode(baseline_stat)
     baseline = verify_alignment(history, offset, latest_stat: baseline_stat)
+    assert_file_revision(HISTORY, baseline_revision, 'report_history_changed')
     if baseline
       committed_at = scan_started_at(baseline.fetch('at'))
       raise 'future_committed_report_timestamp' if committed_at > Time.now
@@ -507,16 +536,15 @@ module ReportPublication
       baseline[HISTORY_END_OFFSET] = offset.to_s
       adopted_bytes = JSON.pretty_generate(baseline) + "\n"
       adopted = durable_stage(LATEST_STAGE, adopted_bytes, lock_identity)
-      assert_destination(path, expected)
-      raise 'report_history_changed' unless history.size == offset
+      assert_destination(*destination)
+      assert_file_revision(HISTORY, baseline_revision, 'report_history_changed')
 
       bindings = { HISTORY => inode(history.stat), LATEST => old_latest, LATEST_STAGE => adopted,
                    LOCK => lock_identity }
       assert_file_identities(bindings, 'report_files_changed')
-      history_revision = file_revision(history.stat)
       _, stage_revision = verify_report_payload(LATEST_STAGE, adopted, adopted_bytes.bytesize,
                                                 Digest::SHA256.hexdigest(adopted_bytes))
-      promote_staged_report(stage_revision, history_revision, bindings, scope)
+      promote_staged_report(stage_revision, baseline_revision, bindings, destination, scope)
       old_latest = adopted
     end
     end_offset = offset + row.bytesize
@@ -527,7 +555,7 @@ module ReportPublication
                row: row, history: inode(history.stat),
                old_latest: old_latest, new_latest: new_latest,
                latest_size: latest_bytes.bytesize, latest_sha256: Digest::SHA256.hexdigest(latest_bytes) }
-    raise 'report_history_changed' unless history.size == offset
+    assert_file_revision(HISTORY, baseline_revision, 'report_history_changed')
 
     journal_payload = JSON.generate(record)
     journal = durable_stage(JOURNAL_STAGE, journal_payload, lock_identity, limit: MAX_BYTES + JOURNAL_INTEGRITY_BYTES)
@@ -535,19 +563,26 @@ module ReportPublication
     assert_isolated(isolation, opened: [history])
     sync_directory
     assert_file_identities(report_bindings.merge(JOURNAL_STAGE => journal, JOURNAL => nil, LOCK => lock_identity))
-    raise 'report_history_changed' unless history.size == offset
+    journal_stage_revision = verify_journal_payload(JOURNAL_STAGE, journal, journal_payload)
+    assert_file_revision(HISTORY, baseline_revision, 'report_history_changed')
+    assert_file_revision(JOURNAL_STAGE, journal_stage_revision, 'report_transaction_unverified')
+    assert_destination(*destination)
 
     rename_durably(JOURNAL_STAGE, JOURNAL)
     transaction_bindings = report_bindings.merge(JOURNAL => journal, LOCK => lock_identity)
     assert_file_identities(transaction_bindings)
-    raise 'report_history_changed' unless history.size == offset
+    assert_file_revision(HISTORY, baseline_revision, 'report_history_changed')
+    journal_revision = verify_journal_payload(JOURNAL, journal, journal_payload)
 
     begin
       assert_scope_snapshot(scope)
+      assert_file_revision(HISTORY, baseline_revision, 'report_history_changed')
+      assert_file_revision(JOURNAL, journal_revision, 'report_transaction_unverified')
+      assert_destination(*destination)
       raise 'report_write_incomplete' unless history.write(row) == row.bytesize
       history.fsync
       raise 'report_history_changed' unless history.size == end_offset
-      assert_destination(path, expected)
+      assert_destination(*destination)
       assert_isolated(isolation, opened: [history])
       assert_file_identities(transaction_bindings, 'report_files_changed')
 
@@ -558,15 +593,17 @@ module ReportPublication
       end
       _, stage_revision = verify_report_payload(LATEST_STAGE, new_latest, record[:latest_size],
                                                 record[:latest_sha256])
-      promote_staged_report(stage_revision, history_revision, transaction_bindings, scope)
+      promote_staged_report(stage_revision, history_revision, transaction_bindings, destination, scope,
+                            journal_revision: journal_revision)
     rescue StandardError
-      recovery = recover(history, lock_identity, expected_journal: journal, expected_payload: journal_payload)
+      recovery = recover(history, lock_identity, destination,
+                         expected_journal: journal, expected_payload: journal_payload)
       return end_offset if recovery == :committed
 
       raise
     end
     remove_journal({ HISTORY => record[:history], LATEST => new_latest, LATEST_STAGE => nil,
-                     JOURNAL => journal, LOCK => lock_identity })
+                     JOURNAL => journal, LOCK => lock_identity }, journal_revision, destination)
     end_offset
   end
 
@@ -607,7 +644,9 @@ module ReportPublication
         # Recovery must not flush an append to a descriptor it can no longer verify.
         history.sync = true
         assert_isolated(isolation, opened: [lock, history])
-        publish_transaction(history, report, row, path, expected, isolation, scope, lock_identity)
+        offset = publish_transaction(history, report, row, [path, expected], isolation, scope, lock_identity)
+        assert_destination(path, expected)
+        offset
       end
     end
   end
