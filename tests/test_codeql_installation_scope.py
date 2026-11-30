@@ -369,9 +369,10 @@ require('node:module').syncBuiltinESMExports();
 
         result = self.run_scanner(preload=preload)
         self.assertEqual(result.returncode, 0, result.stderr)
-        parents = self.output.resolve().parents
+        target = self.output.resolve()
+        synced_paths = [*target.parents, target / "latest.json", target, target / "history.jsonl"]
         self.assertEqual(trace.read_text().splitlines(),
-                         [f"{path.stat().st_dev}:{path.stat().st_ino}" for path in parents])
+                         [f"{path.stat().st_dev}:{path.stat().st_ino}" for path in synced_paths])
 
     def test_failed_parent_sync_stops_before_collection(self):
         self.output = self.root / "new" / "report"
@@ -446,34 +447,32 @@ require('node:module').syncBuiltinESMExports();
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), json.loads((self.output / "latest.json").read_text()))
 
-    def test_publication_preserves_large_inode_identity(self):
+    def test_publication_rejects_distinct_large_directory_inodes(self):
+        self.output.mkdir()
         self.output = self.output.resolve()
         preload = self.root / "large-inode.cjs"
         preload.write_text("""
 const fs = require('node:fs');
-const cp = require('node:child_process');
 const stat = fs.lstatSync;
-const exec = cp.execFileSync;
-const ino = 9007199254740993n;
+const open = fs.openSync;
 fs.lstatSync = (path, ...args) => {
   const result = stat(path, ...args);
-  if (result && (path === TARGET || path === '.')) {
-    result.ino = typeof result.ino === 'bigint' ? ino : Number(ino);
+  if (result && typeof result.ino === 'bigint') {
+    if (path === TARGET) result.ino = 2n ** 53n;
+    if (path === '.') result.ino = 2n ** 53n + 1n;
   }
   return result;
 };
-cp.execFileSync = (file, args, ...options) => {
-  if (args[1] === 'publish') {
-    if (args[4] !== String(ino)) throw new Error('fixture_inode_rounded');
-    args = [...args.slice(0, 4), String(stat(TARGET, { bigint: true }).ino)];
-  }
-  return exec(file, args, ...options);
+fs.openSync = (path, ...args) => {
+  if (path === '.report-latest.pending') throw new Error('fixture_stage_reached');
+  return open(path, ...args);
 };
 require('node:module').syncBuiltinESMExports();
 """.replace("TARGET", json.dumps(str(self.output))))
         result = self.run_scanner(preload=preload)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), json.loads((self.output / "latest.json").read_text()))
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("report_directory_changed", result.stderr)
+        self.assertEqual(list(self.output.iterdir()), [])
 
     def test_scheduled_diagnostics_only_emit_bounded_categories(self):
         latest = self.root / ".merglbot/codeql-conflict/latest.json"
@@ -678,27 +677,56 @@ require('node:module').syncBuiltinESMExports();
                 self.assertEqual((self.output / "history.jsonl").read_bytes(), b"")
                 self.assertFalse((self.output / "latest.json").exists())
 
-    def test_publication_does_not_truncate_an_unexpected_open_file(self):
-        self.output.mkdir()
-        latest = self.output / "latest.json"
-        history = self.output / "history.jsonl"
-        latest.write_bytes(b"existing report")
-        history.write_bytes(b"existing history")
-        other = self.root / "other"
-        other.write_bytes(b"unrelated data")
-        preload = self.root / "open-report.cjs"
-        preload.write_text("""
+    def test_publication_preserves_reports_when_the_staged_write_cannot_complete(self):
+        for case, diagnostic in (
+            ("history_descriptor", "report_files_changed"),
+            ("report_alias", "report_files_alias"),
+            ("late_stdout_alias", "report_stdout_alias"),
+            ("partial_stage", "fixture_stage_write_error"),
+        ):
+            with self.subTest(case=case):
+                self.output = self.root / case
+                self.output.mkdir()
+                latest = self.output / "latest.json"
+                history = self.output / "history.jsonl"
+                latest.write_bytes(b"existing report")
+                history.write_bytes(b"existing history")
+                other = self.root / "other"
+                other.write_bytes(b"unrelated data")
+                preload = self.root / "open-report.cjs"
+                preload.write_text("""
 const fs = require('node:fs');
+const mode = MODE;
 const open = fs.openSync;
-fs.openSync = (path, ...args) => open(path === 'latest.json' ? OTHER : path, ...args);
+const stat = fs.lstatSync;
+const fstat = fs.fstatSync;
+const write = fs.writeFileSync;
+let stage;
+fs.openSync = (path, ...args) => {
+  const fd = open(path === 'history.jsonl' && mode === 'history_descriptor' ? OTHER : path, ...args);
+  if (path === '.report-latest.pending') stage = fd;
+  return fd;
+};
+fs.lstatSync = (path, ...args) => mode === 'report_alias' && path === 'history.jsonl'
+  ? stat('latest.json', ...args) : stat(path, ...args);
+fs.fstatSync = (fd, ...args) => mode === 'late_stdout_alias' && fd === 1 && stage !== undefined
+  ? fstat(stage, ...args) : fstat(fd, ...args);
+fs.writeFileSync = (fd, value, ...args) => {
+  if (mode === 'partial_stage' && fd === stage) {
+    write(fd, value.slice(0, 8), ...args);
+    throw new Error('fixture_stage_write_error');
+  }
+  return write(fd, value, ...args);
+};
 require('node:module').syncBuiltinESMExports();
-""".replace("OTHER", json.dumps(str(other))))
-        refused = self.run_scanner(preload=preload)
-        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-        self.assertIn("report_files_changed", refused.stderr)
-        self.assertEqual(latest.read_bytes(), b"existing report")
-        self.assertEqual(history.read_bytes(), b"existing history")
-        self.assertEqual(other.read_bytes(), b"unrelated data")
+""".replace("MODE", json.dumps(case)).replace("OTHER", json.dumps(str(other))))
+                refused = self.run_scanner(preload=preload)
+                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                self.assertIn(diagnostic, refused.stderr)
+                self.assertEqual(latest.read_bytes(), b"existing report")
+                self.assertEqual(history.read_bytes(), b"existing history")
+                self.assertEqual(other.read_bytes(), b"unrelated data")
+                self.assertFalse((self.output / ".report-latest.pending").exists())
 
     def test_output_argument_with_parent_component_is_refused_before_normalization(self):
         target = self.root / "target"
