@@ -51,6 +51,13 @@ Path(os.environ['GH_PROOF']).write_text(json.dumps({
 path = args[1]
 mode = os.environ.get('GH_FIXTURE_MODE')
 if path.startswith('installation/repositories?'):
+    if mode in ('scope_edited', 'scope_refreshed'):
+        scope = Path(os.environ['GH_SCOPE_FIXTURE'])
+        if mode == 'scope_edited':
+            scope.write_bytes(scope.read_bytes().replace(b'example', b'changed'))
+        else:
+            revision = scope.stat()
+            os.utime(scope, ns=(revision.st_atime_ns, revision.st_mtime_ns + 1_000_000_000))
     repo_id = 18 if mode == 'mismatch' else 17
     repos = [{'id': repo_id, 'name': 'example', 'full_name': 'merglbot-core/example',
               'archived': False, 'disabled': False}]
@@ -210,7 +217,7 @@ else:
         env = os.environ.copy()
         env.update({"HOME": str(self.root), "PATH": f"{self.bin}:{env['PATH']}",
                     "GH_CALLS": str(self.calls), "GH_PROOF": str(self.proof),
-                    "GITHUB_TOKEN": "fixture-only"})
+                    "GH_SCOPE_FIXTURE": str(self.scope), "GITHUB_TOKEN": "fixture-only"})
         env.pop("GH_HOST", None)
         if token:
             env["GH_TOKEN"] = "fixture-only"
@@ -256,6 +263,20 @@ else:
         self.assertEqual(result.returncode, 1)
         self.assertEqual(self.calls_made(), [])
         self.assertEqual((out / "latest.json").read_text(), "previous")
+
+    def test_report_fifo_on_stderr_receives_no_diagnostic(self):
+        self.output.mkdir()
+        history = self.output / "history.jsonl"
+        os.mkfifo(history, 0o600)
+        reader = os.open(history, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        writer = os.open(history, os.O_WRONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, writer)
+        refused = self.run_scanner(stderr=writer)
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertEqual(select.select([reader], [], [], 0)[0], [])
+        self.assertEqual(self.calls_made(), [])
+        self.assertFalse((self.output / "latest.json").exists())
 
     def test_scheduled_latest_symlink_refused_before_reads(self):
         out = self.root / ".merglbot/codeql-conflict"
@@ -638,7 +659,7 @@ require('node:module').syncBuiltinESMExports();
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), json.loads((self.output / "latest.json").read_text()))
 
-    def test_publication_preserves_large_inode_identity(self):
+    def test_ruby_publication_receives_exact_large_inode_argument(self):
         self.output = self.output.resolve()
         preload = self.root / "large-inode.cjs"
         preload.write_text("""
@@ -657,6 +678,7 @@ fs.lstatSync = (path, ...args) => {
 cp.execFileSync = (file, args, ...options) => {
   if (args[1] === 'publish') {
     if (args[4] !== String(ino)) throw new Error('fixture_inode_rounded');
+    fs.writeFileSync('verified-ruby-inode', args[4]);
     args = [...args.slice(0, 4), String(stat(TARGET, { bigint: true }).ino)];
   }
   return exec(file, args, ...options);
@@ -665,6 +687,7 @@ require('node:module').syncBuiltinESMExports();
 """.replace("TARGET", json.dumps(str(self.output))))
         result = self.run_scanner(preload=preload)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.output / "verified-ruby-inode").read_text(), str(2 ** 53 + 1))
         self.assertEqual(json.loads(result.stdout), json.loads((self.output / "latest.json").read_text()))
 
     def test_oversize_serialized_report_preserves_previous_files(self):
@@ -831,6 +854,36 @@ end)
         self.assertEqual([json.loads(line)["at"] for line in history.read_bytes().splitlines()],
                          [self.report_time(label) for label in ("first", "committed")])
         self.assertFalse((out / ".report-journal").exists())
+
+    def test_interrupted_stage_before_journal_is_reclaimed_on_retry(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        self.assertEqual(self.publish_fixture(out, "first").returncode, 0)
+        latest, history = (out / name for name in ("latest.json", "history.jsonl"))
+        previous = latest.read_bytes(), history.read_bytes()
+        preload = self.root / "stop-before-journal.rb"
+        preload.write_text("""
+File.prepend(Module.new do
+  def fsync
+    super.tap do
+      Process.kill('KILL', Process.pid) if path == '.report-latest.pending'
+    end
+  end
+end)
+""")
+        stopped = self.publish_fixture(out, "interrupted", preload)
+        self.assertEqual(stopped.returncode, -9)
+        self.assertTrue((out / ".report-latest.pending").is_file())
+        self.assertFalse((out / ".report-journal").exists())
+        self.assertEqual((latest.read_bytes(), history.read_bytes()), previous)
+
+        retried = self.publish_fixture(out, "retried")
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertFalse((out / ".report-latest.pending").exists())
+        self.assertFalse((out / ".report-journal").exists())
+        self.assertEqual(json.loads(latest.read_bytes())["at"], self.report_time("retried"))
+        self.assertEqual([json.loads(line)["at"] for line in history.read_bytes().splitlines()],
+                         [self.report_time(label) for label in ("first", "retried")])
 
     def test_interrupted_publish_recovers_on_either_side_of_rename(self):
         for point, expected in (("before", ["first", "last"]),
@@ -1011,7 +1064,7 @@ end)
             self.assertEqual(path.read_bytes(), data)
 
     def test_rollback_rechecks_file_bindings_before_truncate_and_journal_removal(self):
-        for phase in ("truncate-history", "truncate-latest", "truncate-stage", "unlink"):
+        for phase in ("truncate-history", "truncate-latest", "truncate-stage", "rehash-history", "unlink"):
             with self.subTest(phase=phase):
                 out = self.root / phase
                 out.mkdir()
@@ -1039,8 +1092,17 @@ end)
                 swap.write_text("""
 File.prepend(Module.new do
   def read(*args)
+    check_tail = PHASE == 'rehash-history' && path == 'history.jsonl' &&
+                 pos == JSON.parse(File.binread('.report-journal')).fetch('offset') &&
+                 caller_locations(1, 4).any? { |frame| frame.base_label == 'recovery_tail' }
     super.tap do
-      if path == '.report-latest.pending'
+      if check_tail
+        @tail_reads = (@tail_reads || 0) + 1
+        if @tail_reads == 2
+          File.rename('history.jsonl', 'detached-history')
+          File.write('history.jsonl', 'replacement')
+        end
+      elsif path == '.report-latest.pending'
         case PHASE
         when 'truncate-history'
           File.rename('history.jsonl', 'detached-history')
@@ -1069,7 +1131,7 @@ end)
                 refused = self.publish_fixture(out, "retried", swap)
                 self.assertEqual((refused.returncode, refused.stdout), (1, ""))
                 self.assertIn("report_transaction_unverified", refused.stderr)
-                if phase == "truncate-history":
+                if phase in ("truncate-history", "rehash-history"):
                     self.assertEqual(history.read_text(), "replacement")
                     self.assertEqual((out / "detached-history").read_bytes(), original_history)
                     self.assertEqual(latest.read_bytes(), original_latest)
@@ -1502,6 +1564,52 @@ end)
         self.assertEqual((latest.read_bytes(), history.read_bytes()), before)
         self.assertFalse((out / ".report-journal").exists())
 
+    def test_publication_refuses_a_changed_history_offset_at_each_phase(self):
+        for phase, journal_present, journal_stage_present in (
+            ("legacy_adoption", False, False),
+            ("latest_stage", False, False),
+            ("journal_stage", False, True),
+            ("journal_promotion", True, False),
+        ):
+            with self.subTest(phase=phase):
+                out = self.root / phase
+                out.mkdir()
+                self.assertEqual(self.publish_fixture(out, "first").returncode, 0)
+                latest, history = (out / name for name in ("latest.json", "history.jsonl"))
+                if phase == "legacy_adoption":
+                    legacy = json.loads(latest.read_bytes())
+                    legacy.pop("history_end_offset")
+                    latest.write_text(json.dumps(legacy))
+                before_latest, before_history = latest.read_bytes(), history.read_bytes()
+                preload = self.root / "change-history-offset.rb"
+                preload.write_text("""
+File.prepend(Module.new do
+  def fsync
+    super.tap do
+      stage = { 'legacy_adoption' => 'history.jsonl', 'latest_stage' => '.report-latest.pending',
+                'journal_stage' => '.report-journal.pending' }[PHASE]
+      File.open('history.jsonl', 'ab') { |file| file.write("external row\\n") } if path == stage
+    end
+  end
+end)
+File.singleton_class.prepend(Module.new do
+  def rename(before, after)
+    super.tap do
+      if PHASE == 'journal_promotion' && after == '.report-journal'
+        File.open('history.jsonl', 'ab') { |file| file.write("external row\\n") }
+      end
+    end
+  end
+end)
+""".replace("PHASE", json.dumps(phase)))
+                refused = self.publish_fixture(out, "refused", preload)
+                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                self.assertIn("report_history_changed", refused.stderr)
+                self.assertEqual(latest.read_bytes(), before_latest)
+                self.assertEqual(history.read_bytes(), before_history + b"external row\n")
+                self.assertEqual((out / ".report-journal").exists(), journal_present)
+                self.assertEqual((out / ".report-journal.pending").exists(), journal_stage_present)
+
     def test_recovery_accepts_only_version_two_integer_journals(self):
         preload = self.root / "stop-after-journal.rb"
         preload.write_text("""
@@ -1872,7 +1980,7 @@ require('node:module').syncBuiltinESMExports();
                 self.assertEqual([path.read_bytes() for path in reports], before)
                 self.assertEqual(self.calls_made(), calls_before)
 
-    def test_malformed_arguments_do_not_write_diagnostic_to_regular_stderr(self):
+    def test_malformed_arguments_do_not_write_diagnostics(self):
         preload = self.root / "stderr-is-file.cjs"
         preload.write_text("""
 const fs = require('node:fs');
@@ -1884,11 +1992,25 @@ require('node:module').syncBuiltinESMExports();
 """)
         invalid = ("--unknown-option",)
         pipe = self.run_scanner(leading_args=invalid)
-        self.assertEqual(pipe.returncode, 1)
-        self.assertIn("invalid_arguments", pipe.stderr)
+        self.assertEqual((pipe.returncode, pipe.stdout, pipe.stderr), (1, "", ""))
         regular_file = self.run_scanner(leading_args=invalid, preload=preload)
         self.assertEqual((regular_file.returncode, regular_file.stdout, regular_file.stderr), (1, "", ""))
         self.assertEqual(self.calls_made(), [])
+
+    def test_scope_revision_must_match_before_publication(self):
+        original = self.scope.read_bytes()
+        for mode in ("scope_edited", "scope_refreshed"):
+            with self.subTest(mode=mode):
+                self.scope.write_bytes(original)
+                calls_before = len(self.calls_made())
+                refused = self.run_scanner(fixture_mode=mode)
+                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                self.assertIn("invalid_installation_scope", refused.stderr)
+                self.assertGreater(len(self.calls_made()), calls_before)
+                self.assertFalse((self.output / "latest.json").exists())
+                self.assertFalse((self.output / "history.jsonl").exists())
+                if mode == "scope_refreshed":
+                    self.assertEqual(self.scope.read_bytes(), original)
 
     def test_scope_argument_components_are_resolved_by_the_filesystem(self):
         target = self.root / "target"
@@ -1933,8 +2055,9 @@ fs.openSync = (path, ...args) => open(path === APPROVED ? SUBSTITUTE : path, ...
 require('node:module').syncBuiltinESMExports();
 """.replace("APPROVED", json.dumps(str(self.scope))).replace("SUBSTITUTE", json.dumps(str(substitute))))
         refused = self.run_scanner(preload=preload)
-        self.assertEqual(refused.returncode, 1, refused.stderr)
-        self.assertEqual(json.loads(refused.stdout)["status"], "ERROR")
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("invalid_installation_scope", refused.stderr)
+        self.assertFalse(self.output.exists())
         self.assertEqual(self.calls_made(), [])
 
     def test_handoff_rechecks_directory_stream_and_offset(self):
@@ -1978,8 +2101,7 @@ require('node:module').syncBuiltinESMExports();
         alias.symlink_to(target / "child", target_is_directory=True)
         self.output = alias / "../reports"
         refused = self.run_scanner()
-        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-        self.assertIn("invalid_output_path", refused.stderr)
+        self.assertEqual((refused.returncode, refused.stdout, refused.stderr), (1, "", ""))
         self.assertFalse((self.root / "reports").exists())
         self.assertFalse((target / "reports").exists())
         self.assertEqual(self.calls_made(), [])

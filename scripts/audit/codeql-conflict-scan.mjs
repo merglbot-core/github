@@ -21,6 +21,7 @@
 // Installation canary: --installation-scope <approved.json> --output-dir <isolated-dir>
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, chmodSync, rmSync, lstatSync, realpathSync,
   accessSync, closeSync, constants, fstatSync, fsyncSync, openSync, readSync, statSync, writeSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -58,7 +59,7 @@ function findRuby() {
   throw new Error('ruby_interpreter_unavailable');
 }
 const onlyOrgs = [];
-let scopeFile, scopeIdentity, isolatedOutput, wantJson, quiet, ruby, destination, isolatedGhConfig;
+let scopeFile, scopeIdentity, scopeSnapshot, isolatedOutput, wantJson, quiet, ruby, destination, isolatedGhConfig;
 let argumentsValidated = false;
 
 function readArguments(args) {
@@ -105,6 +106,10 @@ function outputStat(path) {
 
 function sameInode(a, b) {
   return a && b && a.dev === b.dev && a.ino === b.ino;
+}
+
+function sameScopeRevision(a, b) {
+  return sameInode(a, b) && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
 function checkReportFile(stat) {
@@ -234,20 +239,23 @@ function outputDirectory({ create = false } = {}) {
       }
     }
     stat = outputStat(path);
-    if (!stat?.isDirectory() || (path === target && (stat.uid !== OUTPUT_UID || (stat.mode & 0o022n)))) {
-      throw new Error('unsafe_report_directory');
-    }
-    if ((stat.uid !== 0n && stat.uid !== OUTPUT_UID) || ((stat.mode & 0o022n) && !(stat.mode & 0o1000n))) {
+    if (!stat?.isDirectory()) throw new Error('unsafe_report_directory');
+    if (path !== target && ((stat.uid !== 0n && stat.uid !== OUTPUT_UID)
+        || ((stat.mode & 0o022n) && !(stat.mode & 0o1000n)))) {
       throw new Error('unsafe_report_ancestor');
     }
     if (isolatedOutput && sameInode(stat, referencedStat(scheduledPath))) {
       throw new Error('output_must_be_isolated');
     }
   }
+  if (!stat?.isDirectory() || stat.uid !== OUTPUT_UID || (stat.mode & 0o022n)) {
+    throw new Error('unsafe_report_directory');
+  }
   if (isolatedOutput) assertReportsDisjoint(path, scheduledPath);
+  const directories = [...parents.map(({ parent }) => parent), path];
   if (create) {
-    const paths = [...parents.map(({ parent }) => parent), path];
-    for (const file of [LATEST, HISTORY]) {
+    const paths = [...directories];
+    for (const file of REPORT_FILES) {
       const full = join(path, file);
       const fileStat = outputStat(full);
       checkReportFile(fileStat);
@@ -258,7 +266,7 @@ function outputDirectory({ create = false } = {}) {
     // invocation. Make the entire path durable before starting collection.
     for (const edge of parents.reverse()) syncOutputParent(edge.parent, edge.stat, edge.createdChild);
   }
-  return { path, stat };
+  return { path, stat, directories };
 }
 
 function initialize() {
@@ -270,6 +278,7 @@ function initialize() {
   }
   checkReportDescriptor(1, 'stdout');
   checkReportDescriptor(2, 'stderr');
+  if (scopeFile) scopeSnapshot = readScopeSnapshot();
   ruby = findRuby();
   destination = outputDirectory({ create: true });
   if (scopeFile) {
@@ -302,8 +311,8 @@ function assertReportsDisjoint(destinationPath, scheduledPath) {
   })) throw new Error('output_must_be_isolated');
 }
 
-function readScopeBytes(file) {
-  const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+function readScopeSnapshot() {
+  const fd = openSync(scopeFile, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const input = fstatSync(fd, { bigint: true });
     if (!input.isFile() || !sameInode(input, scopeIdentity)) throw new Error('invalid_installation_scope');
@@ -315,15 +324,20 @@ function readScopeBytes(file) {
       if (read === 0) break;
       length += read;
     }
-    if (length > SCOPE_MAX_BYTES) throw new Error('invalid_installation_scope');
-    return bytes.subarray(0, length);
+    const afterRead = fstatSync(fd, { bigint: true });
+    if (length > SCOPE_MAX_BYTES || BigInt(length) !== input.size || !sameScopeRevision(input, afterRead)
+        || !sameScopeRevision(afterRead, referencedStat(scopeFile))) {
+      throw new Error('invalid_installation_scope');
+    }
+    const content = bytes.subarray(0, length);
+    return { bytes: content, revision: afterRead, digest: createHash('sha256').update(content).digest('hex') };
   } finally {
     closeSync(fd);
   }
 }
 
-function readInstallationScope(file) {
-  const scope = JSON.parse(readScopeBytes(file));
+function parseInstallationScope(content) {
+  const scope = JSON.parse(content);
   if (!scope || typeof scope !== 'object' || Array.isArray(scope)
       || Object.keys(scope).sort().join(',') !== 'organization,repositories,version'
       || scope.version !== 1 || typeof scope.organization !== 'string'
@@ -510,7 +524,7 @@ function collect() {
   let orgs, scopedRepositories;
   if (scopeFile) {
     try {
-      const scope = readInstallationScope(scopeFile);
+      const scope = parseInstallationScope(scopeSnapshot.bytes);
       scopedRepositories = installationRepositories(scope);
       orgs = [scope.organization];
     } catch (error) {
@@ -685,31 +699,33 @@ function assertDestination() {
       || !sameInode(outputStat('.'), destination.stat)) {
     throw new Error('report_directory_changed');
   }
-  for (const file of [LATEST, HISTORY]) {
-    checkReportFile(outputStat(file));
-  }
+  const stats = REPORT_FILES.map(file => outputStat(file));
+  for (const stat of stats) checkReportFile(stat);
+  const [latest, history] = stats;
+  if (sameInode(latest, history)) throw new Error('report_files_alias');
+  checkOutputAcl([...current.directories,
+    ...REPORT_FILES.filter((_, index) => stats[index]).map(file => join(current.path, file))]);
+  return { latest, history };
 }
 
 function checkReportDescriptor(fd, name) {
   const stream = fstatSync(fd, { bigint: true });
-  if (stream.isFile()) {
-    if (scopeFile && (sameInode(stream, scopeIdentity) || sameInode(stream, referencedStat(scopeFile)))) {
-      throw new Error(`installation_scope_${name}_alias`);
-    }
-    const directories = isolatedOutput ? [SCHEDULED_DIR, isolatedOutput] : [SCHEDULED_DIR];
-    for (const directory of directories) {
-      if (REPORT_FILES.some(file => sameInode(stream, referencedStat(join(directory, file))))) {
-        throw new Error(`report_${name}_alias`);
-      }
+  if (scopeFile && (sameInode(stream, scopeIdentity) || sameInode(stream, referencedStat(scopeFile)))) {
+    throw new Error(`installation_scope_${name}_alias`);
+  }
+  const directories = isolatedOutput ? [SCHEDULED_DIR, isolatedOutput] : [SCHEDULED_DIR];
+  for (const directory of directories) {
+    if (REPORT_FILES.some(file => sameInode(stream, referencedStat(join(directory, file))))) {
+      throw new Error(`report_${name}_alias`);
     }
   }
   return stream;
 }
 
 function safeStderr() {
+  // Argument parsing may have stopped before discovering a protected path.
+  if (!argumentsValidated) return false;
   try {
-    // Argument parsing may have stopped before discovering the output path.
-    if (!argumentsValidated && fstatSync(2, { bigint: true }).isFile()) return false;
     checkReportDescriptor(2, 'stderr');
     return true;
   } catch {
@@ -718,7 +734,7 @@ function safeStderr() {
 }
 
 function failureDiagnostic(error) {
-  const category = /^[a-z_]+$/.test(error.message) ? error.message : 'report_publication_failed';
+  const category = error instanceof Error && /^[a-z_]+$/.test(error.message) ? error.message : 'report_publication_failed';
   return `codeql-conflict-scan: ${category}\n`;
 }
 
@@ -729,6 +745,12 @@ function publishReport(json) {
   assertScopeOutsideReports();
   checkReportDescriptor(1, 'stdout');
   checkReportDescriptor(2, 'stderr');
+  if (scopeSnapshot) {
+    const current = readScopeSnapshot();
+    if (!sameScopeRevision(scopeSnapshot.revision, current.revision) || scopeSnapshot.digest !== current.digest) {
+      throw new Error('invalid_installation_scope');
+    }
+  }
   let offset;
   const scope = scopeFile
     ? [String(scopeIdentity.dev), String(scopeIdentity.ino), localPath(SCHEDULED_DIR)] : [];
@@ -750,7 +772,13 @@ function publishReport(json) {
 
 function writeStream(stream, text) {
   if (stream.destroyed) return Promise.resolve(text.length === 0);
-  return new Promise(resolve => stream.write(text, error => resolve(!error)));
+  return new Promise(resolve => {
+    try {
+      stream.write(text, error => resolve(!error));
+    } catch {
+      resolve(false);
+    }
+  });
 }
 
 function writeStdout(text) {
@@ -773,12 +801,14 @@ function writeStdout(text) {
 }
 
 async function deliverOutput(stdout, stderr = '') {
+  // Discard queued progress if stderr can no longer be verified.
+  if (!safeStderr()) process.exit(1);
   // A reader that stops consuming a pipe must not keep the completed scan alive.
   const deadline = setTimeout(() => process.exit(1), 4000);
   try {
     const [delivered] = await Promise.all([
       writeStdout(stdout),
-      safeStderr() ? writeStream(process.stderr, stderr) : true,
+      writeStream(process.stderr, stderr),
     ]);
     if (!delivered) process.exitCode = 1;
   } finally {

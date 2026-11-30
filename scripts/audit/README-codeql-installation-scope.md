@@ -27,6 +27,11 @@ regular file outside the report paths. The scanner rejects a missing or
 dangling scope before creating its output directory. No token value belongs
 in the scope file or command arguments.
 
+The scanner reads at most 64 KiB from the approved scope descriptor. Before
+publishing, it checks the descriptor identity, file metadata and SHA-256
+against the snapshot used for collection. A mismatch aborts publication.
+A malformed command line exits with status 1 without writing to either stream.
+
 Before scanning, the tool refuses a missing `GH_TOKEN`, queries the
 installation-only `/installation/repositories` endpoint, and requires its
 complete paginated repository ID/name/owner set to equal the reviewed file.
@@ -65,8 +70,17 @@ pair together and verify the tail and recorded offset before resuming.
 If publication reports `report_transaction_unverified` or
 `report_history_missing`, preserve the journal and existing report files for
 operator inspection before restarting publication.
+`report_history_mismatch` means the latest report does not match the committed
+history boundary. `invalid_history_tail` means the final row could not be
+validated. Pause publication and preserve the files. Before resuming, verify
+the last complete history row and the matching report and offset, or restore a
+verified matching pair while publication is paused.
 Automatic recovery accepts version 2 journals only. If an earlier journal is
 present, leave it intact and verify a matching report pair before resuming.
+The publisher checks the open history descriptor before writing, stages the
+replacement report and journals the update. Stdout and stderr must be separate
+from the scope and all scheduled and isolated report files. A stream delivery
+failure returns 1 even if the report pair has already been committed.
 
 For this first canary, an ambiguous `403`/`404` from the CodeQL default-setup
 endpoint, or a `404` for the workflow directory, is unswept and nonzero. Those

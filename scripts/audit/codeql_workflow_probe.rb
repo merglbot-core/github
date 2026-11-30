@@ -58,7 +58,7 @@ def probe(body)
   { triggers: triggers, step_uses: step_uses, job_uses: job_uses }
 end
 
-# Shared with the scanner so an installation still needs only its existing two files.
+# Workflow projection and report publication share this scanner entry point.
 module ReportPublication
   LATEST = 'latest.json'
   HISTORY = 'history.jsonl'
@@ -400,7 +400,7 @@ module ReportPublication
         unless recovery_tail(history, offset, row, prefix_sha256) == appended
           raise 'report_history_changed'
         end
-        assert_lock(lock_identity)
+        assert_file_identities(bindings)
         history.truncate(offset)
       end
     elsif latest != record.fetch('new_latest') || appended != row || stage
@@ -419,9 +419,10 @@ module ReportPublication
     raise 'report_history_changed' unless inode(history.stat) == inode(checked_stat(HISTORY))
 
     recover(history, lock_identity)
+    offset = history.size
     baseline_stat = checked_stat(LATEST)
     old_latest = inode(baseline_stat)
-    baseline = verify_alignment(history, latest_stat: baseline_stat)
+    baseline = verify_alignment(history, offset, latest_stat: baseline_stat)
     if baseline
       committed_at = scan_started_at(baseline.fetch('at'))
       raise 'future_committed_report_timestamp' if committed_at > Time.now
@@ -430,7 +431,6 @@ module ReportPublication
 
     remove_if_present(LATEST_STAGE, lock_identity)
     remove_if_present(JOURNAL_STAGE, lock_identity)
-    offset = history.size
     if baseline && !baseline.key?(HISTORY_END_OFFSET)
       # Adopt a legacy pair under the lock before creating any new journal.
       # A crash here leaves the same report and unchanged history on either side of the rename.
@@ -443,6 +443,7 @@ module ReportPublication
                                LOCK => lock_identity },
                              'report_files_changed')
 
+      raise 'report_history_changed' unless history.size == offset
       rename_durably(LATEST_STAGE, LATEST)
       old_latest = adopted
     end
@@ -452,14 +453,20 @@ module ReportPublication
     record = { version: 2, offset: offset, prefix_sha256: history_prefix_sha256(history, offset),
                row: row, history: inode(history.stat),
                old_latest: old_latest, new_latest: new_latest }
+    raise 'report_history_changed' unless history.size == offset
+
     journal = durable_stage(JOURNAL_STAGE, JSON.generate(record), lock_identity)
     report_bindings = { HISTORY => record[:history], LATEST => old_latest, LATEST_STAGE => new_latest }
     assert_isolated(isolation, opened: [history])
     sync_directory
     assert_file_identities(report_bindings.merge(JOURNAL_STAGE => journal, JOURNAL => nil, LOCK => lock_identity))
+    raise 'report_history_changed' unless history.size == offset
+
     rename_durably(JOURNAL_STAGE, JOURNAL)
     transaction_bindings = report_bindings.merge(JOURNAL => journal, LOCK => lock_identity)
     assert_file_identities(transaction_bindings)
+    raise 'report_history_changed' unless history.size == offset
+
     begin
       raise 'report_write_incomplete' unless history.write(row) == row.bytesize
       history.fsync
