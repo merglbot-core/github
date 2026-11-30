@@ -13,7 +13,7 @@
 // orgs through `user/orgs`; an opt-in App canary uses an exact approved scope.
 //
 // Output: ~/.merglbot/codeql-conflict/latest.json (+ history jsonl). Exit codes:
-//   0 = swept, no conflict     2 = conflict(s) found     1 = scan could not complete
+//   0 = swept, no conflict     2 = conflict(s) found     1 = scan or output delivery incomplete
 // A partial sweep is reported as status=DEGRADED with the unswept repos named; it is
 // NOT a clean zero. The autonomy digest renders this file and flags staleness.
 //
@@ -22,7 +22,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync,
-  mkdtempSync, chmodSync, rmSync, existsSync, lstatSync, realpathSync } from 'node:fs';
+  mkdtempSync, chmodSync, rmSync, existsSync, lstatSync, realpathSync, fstatSync, writeSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve, dirname, basename } from 'node:path';
 
@@ -30,7 +30,8 @@ import { join, resolve, dirname, basename } from 'node:path';
 function handleStreamError(error) {
   if (error.code !== 'EPIPE') throw error;
 }
-process.stdout.on('error', handleStreamError);
+// The stdout write callback reports delivery errors to the exit-status logic.
+process.stdout.on('error', () => {});
 process.stderr.on('error', handleStreamError);
 
 // Filenames from github#789's estate sweep + a content probe for anything else that
@@ -459,14 +460,48 @@ function collect() {
     : report.conflicts.length ? 2 : 0;
 }
 
-function finish() {
+function publishReport() {
   report.finished_at = new Date().toISOString();
   validateOutputIsolation();
   mkdirSync(OUT_DIR, { recursive: true });
   writeFileSync(LATEST, JSON.stringify(report, null, 2) + '\n');
   appendFileSync(HISTORY, JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
-  if (wantJson) process.stdout.write(JSON.stringify(report) + '\n');
-  else process.stdout.write(`codeql-conflict-scan ${report.status}: swept ${report.repos_swept}/${report.repos_active} active repos in ${Object.keys(report.orgs).length} orgs; default-setup=${report.default_setup_configured} advanced=${report.advanced_workflow} conflicts=${report.conflicts.length} unswept=${report.unswept.length} unreadable=${report.unreadable.length}\n`);
+  return wantJson ? JSON.stringify(report) + '\n'
+    : `codeql-conflict-scan ${report.status}: swept ${report.repos_swept}/${report.repos_active} active repos in ${Object.keys(report.orgs).length} orgs; default-setup=${report.default_setup_configured} advanced=${report.advanced_workflow} conflicts=${report.conflicts.length} unswept=${report.unswept.length} unreadable=${report.unreadable.length}\n`;
+}
+
+function writeStream(stream, text) {
+  if (stream.destroyed) return Promise.resolve(text.length === 0);
+  return new Promise(resolve => stream.write(text, error => resolve(!error)));
+}
+
+function writeStdout(text) {
+  try {
+    if (!fstatSync(1).isFile()) return writeStream(process.stdout, text);
+
+    // Node's synchronous stdout stream does not expose short file writes.
+    const bytes = Buffer.from(text);
+    for (let offset = 0; offset < bytes.length;) {
+      const remaining = bytes.length - offset;
+      const written = writeSync(1, bytes, offset, remaining, null);
+      if (written <= 0 || written > remaining) return false;
+      offset += written;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function deliverOutput(text) {
+  // A reader that stops consuming a pipe must not keep the completed scan alive.
+  const deadline = setTimeout(() => process.exit(1), 4000);
+  try {
+    const [delivered] = await Promise.all([writeStdout(text), writeStream(process.stderr, '')]);
+    if (!delivered) process.exitCode = 1;
+  } finally {
+    clearTimeout(deadline);
+  }
 }
 
 try {
@@ -483,4 +518,4 @@ try {
   report.errors.push('collection stopped before all repositories could be verified');
   process.exitCode = 1;
 }
-finish();
+await deliverOutput(publishReport());
