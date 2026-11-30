@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 # Project only executable workflow structure; never execute the YAML.
+require 'date'
 require 'json'
 require 'time'
 require 'yaml'
@@ -271,6 +272,11 @@ module ReportPublication
 
   def scan_started_at(value)
     unless value.is_a?(String) && value.match?(/(?:Z|[+-]\d{2}:\d{2})\z/)
+      raise 'invalid_report_timestamp'
+    end
+
+    date = /\A(\d{4})-(\d{2})-(\d{2})T/.match(value)
+    unless date && Date.valid_date?(*date.captures.map(&:to_i), Date::GREGORIAN)
       raise 'invalid_report_timestamp'
     end
 

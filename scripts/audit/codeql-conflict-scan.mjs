@@ -81,6 +81,8 @@ function readArguments(args) {
     }
     if (arg === '--output-dir') {
       if (isolatedOutput) throw new Error('invalid_arguments');
+      // Do not collapse parent traversal before checking directory identities.
+      if (value.split(sep).includes('..')) throw new Error('invalid_output_path');
       isolatedOutput = resolve(value);
     }
   }

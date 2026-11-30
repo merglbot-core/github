@@ -311,7 +311,8 @@ else:
         self.assertEqual(initial.returncode, 0, initial.stderr)
         reports = (out / "latest.json", out / "history.jsonl")
         before = [path.read_bytes() for path in reports]
-        for timestamp in ("", None, 12, "invalid timestamp", "2025-01-01T00:00:00"):
+        for timestamp in ("", None, 12, "invalid timestamp", "2025-01-01T00:00:00",
+                          "2025-02-30T12:00:00Z"):
             with self.subTest(timestamp=timestamp):
                 invalid = self.publish_at(out, timestamp)
                 self.assertEqual(invalid.returncode, 1, invalid.stderr)
@@ -856,8 +857,11 @@ end)
 
         # Damage an older committed row while leaving the row matching latest intact.
         first_start = self.report_time("first").encode()
-        changed = torn.replace(first_start, first_start.replace(b"2026", b"2025", 1), 1)
+        year = int(first_start[:4])
+        different_year = f"{year - 1 if year > 1 else year + 1:04d}".encode()
+        changed = torn.replace(first_start, different_year + first_start[4:], 1)
         self.assertNotEqual(changed, torn)
+        self.assertEqual(len(changed), len(torn))
         history.write_bytes(changed)
         refused = self.publish_fixture(out, "not-committed")
         self.assertEqual(refused.returncode, 1, refused.stderr)
@@ -1308,6 +1312,19 @@ require('node:module').syncBuiltinESMExports();
                 self.assertEqual((refused.returncode, refused.stdout), (1, ""))
                 self.assertIn("invalid_installation_scope", refused.stderr)
                 self.assertFalse(self.output.exists())
+        self.assertEqual(self.calls_made(), [])
+
+    def test_output_argument_with_parent_component_is_refused_before_normalization(self):
+        target = self.root / "target"
+        (target / "child").mkdir(parents=True)
+        alias = self.root / "output-alias"
+        alias.symlink_to(target / "child", target_is_directory=True)
+        self.output = alias / "../reports"
+        refused = self.run_scanner()
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("invalid_output_path", refused.stderr)
+        self.assertFalse((self.root / "reports").exists())
+        self.assertFalse((target / "reports").exists())
         self.assertEqual(self.calls_made(), [])
 
     def test_pending_report_paths_must_be_disjoint_from_scope_identity(self):
@@ -1854,7 +1871,9 @@ const stat = fs.statSync;
 fs.statSync = (path, ...args) => stat(path === SCHEDULED ? CREATED : path, ...args);
 require('node:module').syncBuiltinESMExports();
 """.replace("SCHEDULED", json.dumps(str(scheduled))).replace("CREATED", json.dumps(str(created))))
-        self.output = created / "latest.json" / "nested"
+        # This is the terminal directory, so a later pre-mkdir check cannot
+        # mask removal of the post-mkdir identity check.
+        self.output = created
         refused = self.run_scanner(preload=preload)
         self.assertEqual((refused.returncode, refused.stdout), (1, ""))
         self.assertIn("output_must_be_isolated", refused.stderr)

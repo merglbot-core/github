@@ -21,6 +21,7 @@ approved organization and repository IDs to one installation grant. The caller
 must inject its short-lived installation token as `GH_TOKEN` and specify both
 `--installation-scope <file>` and `--output-dir <isolated-dir>`. The output
 directory and its report files must be separate from the scheduled reports.
+The output path must not contain a `..` component.
 Directory and file aliases are refused. The scope must already exist as a
 regular file outside the report paths. The scanner rejects a missing or
 dangling scope before creating its output directory. No token value belongs
