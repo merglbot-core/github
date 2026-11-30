@@ -62,8 +62,9 @@ the committed report is still ahead of a verified clock, preserve the output
 directory and arrange an operator-led recovery from a verified, matching
 `latest.json` and `history.jsonl` backup with publication paused. Restore the
 pair together and verify the tail and recorded offset before resuming.
-If recovery reports `report_transaction_unverified`, preserve the journal and
-report files for operator inspection before restarting publication.
+If publication reports `report_transaction_unverified` or
+`report_history_missing`, preserve the journal and existing report files for
+operator inspection before restarting publication.
 Automatic recovery accepts version 2 journals only. If an earlier journal is
 present, leave it intact and verify a matching report pair before resuming.
 

@@ -194,7 +194,12 @@ module ReportPublication
     sync_directory
   end
 
-  def remove_journal
+  def assert_file_identities(expected, error = 'report_transaction_unverified')
+    raise error unless expected.all? { |name, identity| inode(checked_stat(name)) == identity }
+  end
+
+  def remove_journal(expected)
+    assert_file_identities(expected)
     File.unlink(JOURNAL)
     sync_directory
   end
@@ -333,14 +338,11 @@ module ReportPublication
     raise 'report_transaction_unverified'
   end
 
-  def assert_recovery_binding(history, journal)
-    unless inode(history.stat) == inode(checked_stat(HISTORY)) && inode(journal) == inode(checked_stat(JOURNAL))
+  def recover(history, expected_journal: nil)
+    journal_stat = checked_stat(JOURNAL)
+    if expected_journal && inode(journal_stat) != expected_journal
       raise 'report_transaction_unverified'
     end
-  end
-
-  def recover(history)
-    journal_stat = checked_stat(JOURNAL)
     return unless journal_stat
 
     record = JSON.parse(read_report_file(JOURNAL, journal_stat))
@@ -358,18 +360,22 @@ module ReportPublication
     raise 'report_history_changed' unless record.fetch('prefix_sha256') == history_prefix_sha256(history, offset)
 
     latest = inode(checked_stat(LATEST))
+    stage = inode(checked_stat(LATEST_STAGE))
+    bindings = { HISTORY => inode(history.stat), JOURNAL => inode(journal_stat),
+                 LATEST => latest, LATEST_STAGE => stage }
     history.seek(offset)
     appended = history.read(size - offset)
     if latest == record.fetch('old_latest')
       verify_alignment(history, offset, require_offset: true)
       # A missing stage may be discarded when the committed history is intact
       # and no bytes need to be removed.
-      if size > offset || checked_stat(LATEST_STAGE)
+      if size > offset || stage
         verify_staged_report(record, offset + row.bytesize, row)
+        bindings[LATEST_STAGE] = record.fetch('new_latest')
       end
 
       if size > offset
-        assert_recovery_binding(history, journal_stat)
+        assert_file_identities(bindings)
         history.truncate(offset)
       end
     elsif latest != record.fetch('new_latest') || appended != row
@@ -380,8 +386,7 @@ module ReportPublication
     history.fsync
     verify_alignment(history, require_offset: true)
     sync_directory
-    assert_recovery_binding(history, journal_stat)
-    remove_journal
+    remove_journal(bindings)
   end
 
   def publish_transaction(history, report, row, path, expected, isolation)
@@ -405,10 +410,8 @@ module ReportPublication
       baseline[HISTORY_END_OFFSET] = offset.to_s
       adopted = durable_stage(LATEST_STAGE, JSON.pretty_generate(baseline) + "\n")
       assert_destination(path, expected)
-      unless inode(checked_stat(HISTORY)) == inode(history.stat) && inode(checked_stat(LATEST)) == old_latest &&
-             inode(checked_stat(LATEST_STAGE)) == adopted
-        raise 'report_files_changed'
-      end
+      assert_file_identities({ HISTORY => inode(history.stat), LATEST => old_latest, LATEST_STAGE => adopted },
+                             'report_files_changed')
 
       rename_durably(LATEST_STAGE, LATEST)
       old_latest = adopted
@@ -419,27 +422,28 @@ module ReportPublication
     record = { version: 2, offset: offset, prefix_sha256: history_prefix_sha256(history, offset),
                row: row, history: inode(history.stat),
                old_latest: old_latest, new_latest: new_latest }
-    durable_stage(JOURNAL_STAGE, JSON.generate(record))
+    journal = durable_stage(JOURNAL_STAGE, JSON.generate(record))
+    report_bindings = { HISTORY => record[:history], LATEST => old_latest, LATEST_STAGE => new_latest }
     assert_isolated(isolation, opened: [history])
     sync_directory
+    assert_file_identities(report_bindings.merge(JOURNAL_STAGE => journal, JOURNAL => nil))
     rename_durably(JOURNAL_STAGE, JOURNAL)
+    transaction_bindings = report_bindings.merge(JOURNAL => journal)
+    assert_file_identities(transaction_bindings)
     begin
       raise 'report_write_incomplete' unless history.write(row) == row.bytesize
       history.fsync
       raise 'report_history_changed' unless history.size == end_offset
       assert_destination(path, expected)
       assert_isolated(isolation, opened: [history])
-      unless inode(checked_stat(HISTORY)) == record[:history] && inode(checked_stat(LATEST)) == old_latest &&
-             inode(checked_stat(LATEST_STAGE)) == new_latest
-        raise 'report_files_changed'
-      end
+      assert_file_identities(transaction_bindings, 'report_files_changed')
 
       rename_durably(LATEST_STAGE, LATEST)
     rescue StandardError
-      recover(history)
+      recover(history, expected_journal: journal)
       raise
     end
-    remove_journal
+    remove_journal({ HISTORY => record[:history], LATEST => new_latest, LATEST_STAGE => nil, JOURNAL => journal })
     end_offset
   end
 
@@ -467,8 +471,12 @@ module ReportPublication
       assert_isolated(isolation, opened: [lock])
       raise 'future_report_timestamp' if scan_started_at(report.fetch('at')) > Time.now
 
-      checked_stat(HISTORY)
-      File.open(HISTORY, File::RDWR | File::APPEND | File::CREAT | OPEN_SAFE, 0o600) do |history|
+      history_flags = File::RDWR | File::APPEND | OPEN_SAFE
+      unless checked_stat(HISTORY)
+        assert_file_identities({ LATEST => nil, JOURNAL => nil }, 'report_history_missing')
+        history_flags |= File::CREAT | File::EXCL
+      end
+      File.open(HISTORY, history_flags, 0o600) do |history|
         history.binmode
         # Recovery must not flush an append to a descriptor it can no longer verify.
         history.sync = true

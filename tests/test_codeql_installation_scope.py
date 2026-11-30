@@ -891,7 +891,7 @@ end)
                 self.assertEqual([path.read_bytes() for path in files], before)
 
     def test_rollback_rechecks_file_bindings_before_truncate_and_journal_removal(self):
-        for phase in ("truncate", "unlink"):
+        for phase in ("truncate-history", "truncate-latest", "truncate-stage", "unlink"):
             with self.subTest(phase=phase):
                 out = self.root / phase
                 out.mkdir()
@@ -911,16 +911,27 @@ end)
                 latest = out / "latest.json"
                 history = out / "history.jsonl"
                 journal = out / ".report-journal"
+                stage = out / ".report-latest.pending"
                 original_latest = latest.read_bytes()
                 original_history = history.read_bytes()
+                original_stage = stage.read_bytes()
                 swap = self.root / f"swap-{phase}.rb"
                 swap.write_text("""
 File.prepend(Module.new do
   def read(*args)
     super.tap do
-      if PHASE == 'truncate' && path == '.report-latest.pending'
-        File.rename('history.jsonl', 'detached-history')
-        File.write('history.jsonl', 'replacement')
+      if path == '.report-latest.pending'
+        case PHASE
+        when 'truncate-history'
+          File.rename('history.jsonl', 'detached-history')
+          File.write('history.jsonl', 'replacement')
+        when 'truncate-latest'
+          File.binwrite('separate-latest', File.binread('.report-latest.pending'))
+          File.rename('separate-latest', 'latest.json')
+        when 'truncate-stage'
+          File.rename('.report-latest.pending', 'detached-stage')
+          File.write('.report-latest.pending', 'replacement')
+        end
       end
     end
   end
@@ -938,14 +949,91 @@ end)
                 refused = self.publish_fixture(out, "retried", swap)
                 self.assertEqual((refused.returncode, refused.stdout), (1, ""))
                 self.assertIn("report_transaction_unverified", refused.stderr)
-                self.assertEqual(latest.read_bytes(), original_latest)
-                if phase == "truncate":
+                if phase == "truncate-history":
                     self.assertEqual(history.read_text(), "replacement")
                     self.assertEqual((out / "detached-history").read_bytes(), original_history)
-                    self.assertTrue(journal.exists())
+                    self.assertEqual(latest.read_bytes(), original_latest)
+                elif phase == "truncate-latest":
+                    self.assertEqual(history.read_bytes(), original_history)
+                    self.assertEqual(latest.read_bytes(), original_stage)
+                    self.assertEqual(stage.read_bytes(), original_stage)
+                elif phase == "truncate-stage":
+                    self.assertEqual(history.read_bytes(), original_history)
+                    self.assertEqual(latest.read_bytes(), original_latest)
+                    self.assertEqual(stage.read_text(), "replacement")
+                    self.assertEqual((out / "detached-stage").read_bytes(), original_stage)
                 else:
+                    self.assertEqual(latest.read_bytes(), original_latest)
                     self.assertEqual(journal.read_text(), "replacement")
                     self.assertTrue((out / "detached-journal").exists())
+                self.assertTrue(journal.exists())
+
+    def test_publication_preserves_replaced_journal_at_each_write_boundary(self):
+        for phase in ("stage", "promoted", "after-append", "cleanup"):
+            with self.subTest(phase=phase):
+                out = self.root / phase
+                out.mkdir()
+                initial = self.publish_fixture(out, "first")
+                self.assertEqual(initial.returncode, 0, initial.stderr)
+                latest = out / "latest.json"
+                history = out / "history.jsonl"
+                before = latest.read_bytes(), history.read_bytes()
+                preload = self.root / f"replace-journal-{phase}.rb"
+                preload.write_text("""
+def replace_journal(path)
+  File.rename(path, 'detached-journal')
+  replacement = PHASE == 'after-append' ? File.read('detached-journal') : 'replacement'
+  File.write(path, replacement)
+end
+File.prepend(Module.new do
+  def fsync
+    super.tap do
+      replace_journal(path) if PHASE == 'stage' && path == '.report-journal.pending'
+      replace_journal('.report-journal') if PHASE == 'after-append' && path == 'history.jsonl'
+    end
+  end
+end)
+File.singleton_class.prepend(Module.new do
+  def rename(source, destination)
+    super.tap do
+      if (PHASE == 'promoted' && destination == '.report-journal') ||
+         (PHASE == 'cleanup' && destination == 'latest.json')
+        replace_journal('.report-journal')
+      end
+    end
+  end
+end)
+""".replace("PHASE", json.dumps(phase)))
+                refused = self.publish_fixture(out, "second", preload)
+                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                self.assertIn("report_transaction_unverified", refused.stderr)
+                journal = out / (".report-journal.pending" if phase == "stage" else ".report-journal")
+                detached = out / "detached-journal"
+                self.assertTrue(journal.is_file(), f"journal missing at {phase}")
+                self.assertEqual(journal.read_bytes(), detached.read_bytes() if phase == "after-append" else b"replacement")
+                self.assertNotEqual(journal.stat().st_ino, detached.stat().st_ino)
+                original_journal = json.loads(detached.read_bytes())
+                self.assertEqual(original_journal["offset"], len(before[1]))
+                expected_history = before[1]
+                if phase in ("after-append", "cleanup"):
+                    expected_history += original_journal["row"].encode()
+                self.assertEqual(history.read_bytes(), expected_history)
+                if phase == "cleanup":
+                    self.assertEqual(json.loads(latest.read_bytes())["at"], self.report_time("second"))
+                else:
+                    self.assertEqual(latest.read_bytes(), before[0])
+
+    def test_missing_history_is_preserved_when_a_report_or_journal_exists(self):
+        for name in ("latest.json", ".report-journal"):
+            with self.subTest(name=name):
+                out = self.root / name
+                out.mkdir()
+                (out / name).write_text("untouched")
+                refused = self.publish_fixture(out, "first")
+                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                self.assertIn("report_history_missing", refused.stderr)
+                self.assertFalse((out / "history.jsonl").exists())
+                self.assertEqual((out / name).read_text(), "untouched")
 
     def test_duplicate_history_tail_cannot_bypass_committed_offset(self):
         out = self.root / "publisher"
