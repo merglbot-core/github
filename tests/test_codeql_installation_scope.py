@@ -221,24 +221,80 @@ else:
         self.assertEqual(json.loads(result.stdout), expected)
         self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 1)
 
-    def test_closed_output_reader_preserves_conflict_status(self):
+    def test_regular_stdout_file_retries_short_writes_and_fails_on_no_progress(self):
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked):
+                preload = self.root / "short-write.cjs"
+                preload.write_text("""
+const fs = require('node:fs');
+const write = fs.writeSync;
+let partial = false;
+fs.writeSync = function(fd, bytes, offset, length, position) {
+  if (fd !== 1) return write.apply(this, arguments);
+  if (!partial) {
+    partial = true;
+    return write(fd, bytes, offset, Math.floor(length / 2), position);
+  }
+  return BLOCKED ? 0 : write.apply(this, arguments);
+};
+require('node:module').syncBuiltinESMExports();
+""".replace("BLOCKED", str(blocked).lower()))
+                redirected = self.root / "redirected.json"
+                with redirected.open("wb") as output:
+                    result = self.run_scanner(stdout=output, preload=preload)
+                self.assertEqual(result.returncode, int(blocked), result.stderr)
+
+                report = json.loads((self.output / "latest.json").read_bytes())
+                history = self.output / "history.jsonl"
+                self.assertEqual(report["status"], "OK")
+                self.assertEqual(json.loads(history.read_text().splitlines()[-1])["status"], "OK")
+                if blocked:
+                    self.assertTrue(redirected.read_bytes().startswith(b'{"at":'))
+                    with self.assertRaises(json.JSONDecodeError):
+                        json.loads(redirected.read_bytes())
+                else:
+                    self.assertTrue(redirected.read_bytes().endswith(b"\n"), "truncated JSON")
+                    self.assertEqual(json.loads(redirected.read_bytes()), report)
+
+    def test_open_nonreading_pipes_have_a_bounded_drain(self):
+        for destination in ("stdout", "stderr"):
+            with self.subTest(destination=destination):
+                read_fd, write_fd = os.pipe()
+                try:
+                    with os.fdopen(write_fd, "wb") as pipe:
+                        os.set_blocking(pipe.fileno(), False)
+                        with self.assertRaises(BlockingIOError):
+                            for _ in range(1024):
+                                os.write(pipe.fileno(), b"x" * 4096)
+                        result = self.run_scanner(fixture_mode="real_conflict", large_report=True,
+                                                  quiet=False, **{destination: pipe})
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    report = json.loads((self.output / "latest.json").read_text())
+                    self.assertEqual(report["status"], "CONFLICT")
+                    if destination == "stderr":
+                        self.assertEqual(json.loads(result.stdout), report)
+                finally:
+                    os.close(read_fd)
+        self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 2)
+
+    def test_closed_output_reader_keeps_durable_conflict_status(self):
         read_fd, write_fd = os.pipe()
         os.close(read_fd)
         with os.fdopen(write_fd, "wb") as pipe:
             result = self.run_scanner(fixture_mode="real_conflict", stdout=pipe, quiet=False)
-        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("CONFLICT", result.stderr)
         self.assertNotIn("EPIPE", result.stderr)
         self.assertEqual(json.loads((self.output / "latest.json").read_text())["status"], "CONFLICT")
 
     def test_closed_report_reader_preserves_clean_and_unavailable_status_in_quiet_mode(self):
-        for has_access, status, name in ((False, 1, "ERROR"), (True, 0, "OK")):
-            with self.subTest(status=status):
+        for has_access, name in ((False, "ERROR"), (True, "OK")):
+            with self.subTest(report_status=name):
                 read_fd, write_fd = os.pipe()
                 os.close(read_fd)
                 with os.fdopen(write_fd, "wb") as pipe:
                     result = self.run_scanner(token=has_access, stdout=pipe)
-                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual(result.stderr, "")
                 self.assertEqual(json.loads((self.output / "latest.json").read_text())["status"], name)
                 if not has_access:
