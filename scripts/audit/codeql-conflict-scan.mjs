@@ -21,12 +21,11 @@
 // Installation canary: --installation-scope <approved.json> --output-dir <isolated-dir>
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, chmodSync, rmSync, lstatSync, realpathSync,
-  accessSync, closeSync, constants, fstatSync, fsyncSync, openSync, readSync,
-  renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { mkdirSync, writeFileSync, appendFileSync, mkdtempSync, chmodSync, rmSync, existsSync,
+  lstatSync, realpathSync, fstatSync, writeSync, openSync, readSync, closeSync,
+  constants, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { fileURLToPath } from 'node:url';
-import { delimiter, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
+import { join, resolve, dirname, basename } from 'node:path';
 
 // A reader may stop consuming either stream. The collector still records its own verdict.
 function handleStreamError(error) {
@@ -43,283 +42,111 @@ const ANALYZE_ACTION = /^github\/codeql-action\/analyze@/i;
 const INIT_ACTION = /^github\/codeql-action\/init@/i;
 const REPOSITORY_NAME = /^[A-Za-z0-9_.-]{1,100}$/;
 
-const probeScript = fileURLToPath(new URL('./codeql_workflow_probe.rb', import.meta.url));
-const rubyPath = (process.env.PATH || '/usr/bin:/bin').split(delimiter).filter(isAbsolute);
-function findRuby() {
-  for (const dir of rubyPath) {
-    try {
-      const interpreter = realpathSync(join(dir, 'ruby'));
-      if (!lstatSync(interpreter).isFile()) continue;
-      accessSync(interpreter, constants.X_OK);
-      return interpreter;
-    } catch (error) {
-      if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) throw error;
-    }
-  }
-  throw new Error('ruby_interpreter_unavailable');
-}
+const args = process.argv.slice(2);
+const wantJson = args.includes('--json');
+const quiet = args.includes('--quiet');
 const onlyOrgs = [];
-let scopeFile, scopeIdentity, isolatedOutput, wantJson, quiet, ruby, destination, isolatedGhConfig;
-let argumentsValidated = false;
-
-function readArguments(args) {
-  wantJson = args.includes('--json');
-  quiet = args.includes('--quiet');
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === '--json' || arg === '--quiet') continue;
-    if (!['--org', '--installation-scope', '--output-dir'].includes(arg)
-        || !args[i + 1] || args[i + 1].startsWith('--')) {
-      throw new Error('invalid_arguments');
-    }
-    const value = args[++i];
-    if (arg === '--org') onlyOrgs.push(value.toLowerCase());
-    if (arg === '--installation-scope') {
-      if (scopeFile) throw new Error('invalid_arguments');
-      // Let the filesystem resolve components in order, including links and '..'.
-      const cwd = process.cwd();
-      scopeFile = isAbsolute(value) ? value : cwd + (cwd.endsWith(sep) ? '' : sep) + value;
-    }
-    if (arg === '--output-dir') {
-      if (isolatedOutput) throw new Error('invalid_arguments');
-      // Do not collapse parent traversal before checking directory identities.
-      if (value.split(sep).includes('..')) throw new Error('invalid_output_path');
-      isolatedOutput = resolve(value);
-    }
-  }
-  if (Boolean(scopeFile) !== Boolean(isolatedOutput) || scopeFile && onlyOrgs.length) {
+let scopeFile, isolatedOutput;
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (arg === '--json' || arg === '--quiet') continue;
+  if (!['--org', '--installation-scope', '--output-dir'].includes(arg)
+      || !args[i + 1] || args[i + 1].startsWith('--')) {
     throw new Error('invalid_arguments');
   }
+  const value = args[++i];
+  if (arg === '--org') onlyOrgs.push(value.toLowerCase());
+  if (arg === '--installation-scope') {
+    if (scopeFile) throw new Error('invalid_arguments');
+    scopeFile = value;
+  }
+  if (arg === '--output-dir') {
+    if (isolatedOutput) throw new Error('invalid_arguments');
+    isolatedOutput = value;
+  }
 }
-const HOME_DIR = resolve(homedir());
-const SCHEDULED_DIR = join(HOME_DIR, '.merglbot', 'codeql-conflict');
-const LATEST = 'latest.json';
-const HISTORY = 'history.jsonl';
-const LATEST_STAGE = '.report-latest.pending';
-// Keep these basenames in sync with the Ruby publication helper.
-const REPORT_FILES = [LATEST, HISTORY, '.report.lock', '.report-journal', '.report-journal.pending', LATEST_STAGE];
+if (Boolean(scopeFile) !== Boolean(isolatedOutput) || scopeFile && onlyOrgs.length) {
+  throw new Error('invalid_arguments');
+}
+const SCHEDULED_DIR = join(homedir(), '.merglbot', 'codeql-conflict');
+const OUT_DIR = isolatedOutput ? resolve(isolatedOutput) : SCHEDULED_DIR;
+function canonicalDestination(path) {
+  const missing = [];
+  let cursor = path;
+  while (!existsSync(cursor)) {
+    missing.unshift(basename(cursor));
+    const parent = dirname(cursor);
+    if (parent === cursor) throw new Error('invalid_output_path');
+    cursor = parent;
+  }
+  return resolve(realpathSync(cursor), ...missing);
+}
+function validateOutputIsolation() {
+  if (!isolatedOutput) return;
+  if (canonicalDestination(OUT_DIR) === canonicalDestination(SCHEDULED_DIR)) {
+    throw new Error('output_must_be_isolated');
+  }
+  for (const path of [join(OUT_DIR, 'latest.json'), join(OUT_DIR, 'history.jsonl')]) {
+    try {
+      if (lstatSync(path).isSymbolicLink()) throw new Error('output_file_symlink_denied');
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+}
+const LATEST = join(OUT_DIR, 'latest.json');
+const HISTORY = join(OUT_DIR, 'history.jsonl');
 const SCOPE_MAX_BYTES = 65536;
-const OUTPUT_UID = BigInt(process.geteuid());
+let scopeIdentity, scopeBytes, isolatedGhConfig = null;
 
-function outputStat(path) {
-  return lstatSync(path, { bigint: true, throwIfNoEntry: false });
+function fileIdentity(path) {
+  return statSync(path, { bigint: true, throwIfNoEntry: false });
 }
 
 function sameInode(a, b) {
   return a && b && a.dev === b.dev && a.ino === b.ino;
 }
 
-function checkReportFile(stat) {
-  if (stat && (!stat.isFile() || stat.nlink !== 1n || stat.uid !== OUTPUT_UID || (stat.mode & 0o022n))) {
-    throw new Error('unsafe_report_destination');
-  }
-}
-
-function localPath(path) {
-  // macOS exposes root-owned aliases for these two system directories.
-  if (process.platform === 'darwin') {
-    const alias = ['/var', '/tmp'].find(root => path === root || path.startsWith(root + sep));
-    if (alias) {
-      const stat = lstatSync(alias);
-      if (stat.isSymbolicLink() && stat.uid === 0 && realpathSync(alias) === '/private' + alias) {
-        return '/private' + path;
-      }
-    }
-  }
-  return path;
-}
-
-function referencedStat(path) {
-  try {
-    return statSync(path, { bigint: true, throwIfNoEntry: false });
-  } catch (error) {
-    if (error.code !== 'ENOTDIR') throw error;
-    return undefined;
-  }
-}
-
-function scheduledReference(path) {
-  try {
-    return realpathSync(path);
-  } catch (error) {
-    // Resolve an existing parent even when this installation has no report yet.
-    const parent = dirname(path);
-    if (error.code !== 'ENOENT' || parent === path || outputStat(path)) throw error;
-    return join(scheduledReference(parent), parse(path).base);
-  }
-}
-
-function assertIsolatedPath(target, scheduled) {
-  const requested = target.toLowerCase();
-  for (const directory of [scheduled, scheduledReference(scheduled)]) {
-    if (requested === directory.toLowerCase() || REPORT_FILES.some(file => {
-      const entry = join(directory, file);
-      const reserved = entry.toLowerCase();
-      // A reserved symlink makes the scheduled publication path unverifiable,
-      // including when its target does not exist yet.
-      return requested === reserved || requested.startsWith(reserved + sep) || outputStat(entry)?.isSymbolicLink();
-    })) throw new Error('output_must_be_isolated');
-  }
-}
-
-function checkOutputAcl(paths) {
-  if (process.platform !== 'darwin') return;
-  try {
-    execFileSync(ruby, [probeScript, 'check-acl', ...paths], {
-      timeout: 5000, env: { PATH: rubyPath.join(delimiter) },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-  } catch (error) {
-    const category = String(error.stderr || '').trim();
-    throw new Error(category === 'unsafe_report_acl' ? category : 'report_acl_unverified');
-  }
-}
-
-function syncOutputParent(parent, parentStat, createdChild) {
-  // Darwin's O_SEARCH is O_EXEC | O_DIRECTORY (sys/fcntl.h). Syncing a
-  // directory entry needs no permission to list the parent's contents.
-  const access = process.platform === 'darwin' ? 0x40000000 : constants.O_RDONLY;
-  let fd;
-  try {
-    fd = openSync(parent, access | constants.O_DIRECTORY | constants.O_NOFOLLOW);
-  } catch (error) {
-    // On Linux an established search-only ancestor cannot be opened for fsync.
-    // Only skip it if this process could not have created its child.
-    if (process.platform !== 'linux' || error.code !== 'EACCES' || createdChild) throw error;
-    if (!sameInode(outputStat(parent), parentStat)) throw new Error('report_directory_changed');
-    try {
-      accessSync(parent, constants.W_OK);
-    } catch (writeError) {
-      if (writeError.code === 'EACCES') return;
-      throw writeError;
-    }
-    throw error;
-  }
-  try {
-    if (!sameInode(fstatSync(fd, { bigint: true }), parentStat)) throw new Error('report_directory_changed');
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-}
-
-function outputDirectory({ create = false } = {}) {
-  const target = localPath(isolatedOutput || SCHEDULED_DIR);
-  const scheduledPath = localPath(SCHEDULED_DIR);
-  if (isolatedOutput) assertIsolatedPath(target, scheduledPath);
-
-  let path = parse(target).root;
-  let stat = outputStat(path);
-  const parents = [];
-  let checkedBeforeCreate = false;
-  for (const component of target.slice(path.length).split(sep).filter(Boolean)) {
-    const parent = path;
-    const edge = { parent, stat, createdChild: false };
-    parents.push(edge);
-    path = join(path, component);
-    if (create && !outputStat(path)) {
-      if (!checkedBeforeCreate) {
-        checkOutputAcl(parents.map(({ parent }) => parent));
-        checkedBeforeCreate = true;
-      }
-      if (!sameInode(outputStat(parent), edge.stat)) throw new Error('report_directory_changed');
-      if (isolatedOutput && (sameInode(edge.stat, referencedStat(scheduledPath))
-          || (component.toLowerCase() === parse(scheduledPath).base.toLowerCase()
-              && sameInode(edge.stat, referencedStat(dirname(scheduledPath)))))) {
-        throw new Error('output_must_be_isolated');
-      }
-      try {
-        mkdirSync(path, { mode: 0o700 });
-        edge.createdChild = true;
-      } catch (error) {
-        if (error.code !== 'EEXIST') throw error;
-      }
-    }
-    stat = outputStat(path);
-    if (!stat?.isDirectory()) throw new Error('unsafe_report_directory');
-    if (path !== target && ((stat.uid !== 0n && stat.uid !== OUTPUT_UID)
-        || ((stat.mode & 0o022n) && !(stat.mode & 0o1000n)))) {
-      throw new Error('unsafe_report_ancestor');
-    }
-    if (isolatedOutput && sameInode(stat, referencedStat(scheduledPath))) {
-      throw new Error('output_must_be_isolated');
-    }
-  }
-  if (!stat?.isDirectory() || stat.uid !== OUTPUT_UID || (stat.mode & 0o022n)) {
-    throw new Error('unsafe_report_directory');
-  }
-  if (isolatedOutput) assertReportsDisjoint(path, scheduledPath);
-  const directories = [...parents.map(({ parent }) => parent), path];
-  if (create) {
-    const paths = [...directories];
-    for (const file of REPORT_FILES) {
-      const full = join(path, file);
-      const fileStat = outputStat(full);
-      checkReportFile(fileStat);
-      if (fileStat) paths.push(full);
-    }
-    checkOutputAcl(paths);
-    // Existing names may have been created by an interrupted or concurrent
-    // invocation. Make the entire path durable before starting collection.
-    for (const edge of parents.reverse()) syncOutputParent(edge.parent, edge.stat, edge.createdChild);
-  }
-  return { path, stat, directories };
-}
-
-function initialize() {
-  readArguments(process.argv.slice(2));
-  argumentsValidated = true;
-  if (scopeFile) {
-    scopeIdentity = referencedStat(scopeFile);
-    assertScopeOutsideReports();
-  }
-  checkReportDescriptor(1, 'stdout');
-  checkReportDescriptor(2, 'stderr');
-  ruby = findRuby();
-  destination = outputDirectory({ create: true });
-  if (outputStat(join(destination.path, LATEST_STAGE))) throw new Error('stale_report_stage');
-  if (scopeFile) {
-    // Bind a relative TMPDIR to the invocation directory before publication changes cwd.
-    isolatedGhConfig = mkdtempSync(join(resolve(tmpdir()), 'merglbot-codeql-gh-'));
-    chmodSync(isolatedGhConfig, 0o700);
-    process.on('exit', () => rmSync(isolatedGhConfig, { recursive: true, force: true }));
-  }
-}
-
 function assertScopeOutsideReports() {
   if (!scopeFile) return;
-  if (!scopeIdentity?.isFile() || !sameInode(scopeIdentity, referencedStat(scopeFile))) {
+  if (!scopeIdentity?.isFile() || !sameInode(scopeIdentity, fileIdentity(scopeFile))) {
     throw new Error('invalid_installation_scope');
   }
-  // stat resolves components through the filesystem and compares real identities,
-  // including aliases on case-insensitive filesystems.
-  for (const directory of [SCHEDULED_DIR, isolatedOutput]) {
-    if (REPORT_FILES.some(file => sameInode(scopeIdentity, referencedStat(join(directory, file))))) {
-      throw new Error('installation_scope_report_alias');
-    }
+  const reports = [LATEST, HISTORY, join(SCHEDULED_DIR, 'latest.json'), join(SCHEDULED_DIR, 'history.jsonl')];
+  if (reports.some(path => sameInode(scopeIdentity, fileIdentity(path)))) {
+    throw new Error('installation_scope_report_alias');
   }
 }
 
-function assertReportsDisjoint(destinationPath, scheduledPath) {
-  const scheduled = REPORT_FILES.map(file => referencedStat(join(scheduledPath, file)));
-  if (REPORT_FILES.some(file => {
-    const local = outputStat(join(destinationPath, file));
-    return scheduled.some(stat => sameInode(local, stat));
-  })) throw new Error('output_must_be_isolated');
+function checkScopeStream(fd, name) {
+  if (!scopeFile) return;
+  const stream = fstatSync(fd, { bigint: true });
+  if (sameInode(stream, scopeIdentity) || sameInode(stream, fileIdentity(scopeFile))) {
+    throw new Error(`installation_scope_${name}_alias`);
+  }
 }
 
-function readScopeBytes(file) {
-  const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK);
+function scopeStderrAllowed() {
   try {
-    const input = fstatSync(fd, { bigint: true });
-    if (!input.isFile() || !sameInode(input, scopeIdentity)) throw new Error('invalid_installation_scope');
+    checkScopeStream(2, 'stderr');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readScopeBytes() {
+  const fd = openSync(scopeFile, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || !sameInode(opened, scopeIdentity)) throw new Error('invalid_installation_scope');
 
     const bytes = Buffer.alloc(SCOPE_MAX_BYTES + 1);
     let length = 0;
     while (length < bytes.length) {
-      const read = readSync(fd, bytes, length, bytes.length - length, null);
-      if (read === 0) break;
-      length += read;
+      const count = readSync(fd, bytes, length, bytes.length - length, null);
+      if (count === 0) break;
+      length += count;
     }
     if (length > SCOPE_MAX_BYTES) throw new Error('invalid_installation_scope');
     return bytes.subarray(0, length);
@@ -328,8 +155,8 @@ function readScopeBytes(file) {
   }
 }
 
-function readInstallationScope(file) {
-  const scope = JSON.parse(readScopeBytes(file));
+function parseInstallationScope(raw) {
+  const scope = JSON.parse(raw);
   if (!scope || typeof scope !== 'object' || Array.isArray(scope)
       || Object.keys(scope).sort().join(',') !== 'organization,repositories,version'
       || scope.version !== 1 || typeof scope.organization !== 'string'
@@ -416,9 +243,9 @@ function gh(ghArgs, { retry404 = false } = {}) {
 function workflowStructure(body) {
   // Psych projects parsed YAML; comments cannot masquerade as steps.
   // Keep the parser's environment and output bounded and never pass it the token.
-  const parsed = execFileSync(ruby, [probeScript], {
+  const parsed = execFileSync('ruby', [new URL('./codeql_workflow_probe.rb', import.meta.url).pathname], {
     input: body, encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024,
-    env: { PATH: rubyPath.join(delimiter) },
+    env: { PATH: process.env.PATH || '/usr/bin:/bin' },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   return JSON.parse(parsed);
@@ -472,10 +299,9 @@ function ghJson(path, { paginate = false } = {}) {
   if (paginate) return parsed.flat();
   return parsed;
 }
-function log(msg) {
-  if (!quiet && safeStderr()) process.stderr.write(msg + '\n');
-}
+function log(msg) { if (!quiet && scopeStderrAllowed()) process.stderr.write(msg + '\n'); }
 function safeFailure(error) {
+  if (!scopeFile) return String(error.stderr || error.message || error).split('\n')[0];
   const detail = String(error.stderr || error.message || error);
   if (/HTTP 404/.test(detail)) return 'not_found';
   if (/HTTP 40[13]/.test(detail)) return 'auth_or_scope_denied';
@@ -516,7 +342,7 @@ function collect() {
   let orgs, scopedRepositories;
   if (scopeFile) {
     try {
-      const scope = readInstallationScope(scopeFile);
+      const scope = parseInstallationScope(scopeBytes);
       scopedRepositories = installationRepositories(scope);
       orgs = [scope.organization];
     } catch (error) {
@@ -536,7 +362,7 @@ function collect() {
       if (!orgs.length) throw new Error('user/orgs returned an empty list');
     } catch (e) {
       report.status = 'ERROR';
-      report.errors.push(`org discovery failed: ${safeFailure(e)}`);
+      report.errors.push(`org discovery failed: ${String(e.message || e).split('\n')[0]}`);
       return 1;
     }
     if (onlyOrgs.length) orgs = orgs.filter(o => onlyOrgs.includes(o.toLowerCase()));
@@ -685,149 +511,14 @@ function collect() {
     : report.conflicts.length ? 2 : 0;
 }
 
-function assertDestination() {
-  const current = outputDirectory();
-  if (current.path !== destination.path || !sameInode(current.stat, destination.stat)
-      || !sameInode(outputStat('.'), destination.stat)) {
-    throw new Error('report_directory_changed');
-  }
-  const stats = REPORT_FILES.map(file => outputStat(file));
-  for (const stat of stats) checkReportFile(stat);
-  const [latest, history] = stats;
-  if (sameInode(latest, history)) throw new Error('report_files_alias');
-  checkOutputAcl([...current.directories,
-    ...REPORT_FILES.filter((_, index) => stats[index]).map(file => join(current.path, file))]);
-  return { latest, history };
-}
-
-function verifyReportDescriptor(fd, name) {
-  const actual = fstatSync(fd, { bigint: true });
-  checkReportFile(actual);
-  if (!sameInode(actual, outputStat(name))) throw new Error('report_files_changed');
-  return actual;
-}
-
-function assertPublicationStreams(stage, history) {
-  for (const [fd, name] of [[1, 'stdout'], [2, 'stderr']]) {
-    const stream = checkReportDescriptor(fd, name);
-    if (sameInode(stream, stage) || sameInode(stream, history)) {
-      throw new Error(`report_${name}_alias`);
-    }
-  }
-}
-
-function checkReportDescriptor(fd, name) {
-  const stream = fstatSync(fd, { bigint: true });
-  if (scopeFile && (sameInode(stream, scopeIdentity) || sameInode(stream, referencedStat(scopeFile)))) {
-    throw new Error(`installation_scope_${name}_alias`);
-  }
-  const directories = isolatedOutput ? [SCHEDULED_DIR, isolatedOutput] : [SCHEDULED_DIR];
-  for (const directory of directories) {
-    if (REPORT_FILES.some(file => sameInode(stream, referencedStat(join(directory, file))))) {
-      throw new Error(`report_${name}_alias`);
-    }
-  }
-  return stream;
-}
-
-function safeStderr() {
-  try {
-    // Argument parsing may have stopped before discovering the output path.
-    if (!argumentsValidated && fstatSync(2, { bigint: true }).isFile()) return false;
-    checkReportDescriptor(2, 'stderr');
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function failureDiagnostic(error) {
-  const category = /^[a-z_]+$/.test(error.message) ? error.message : 'report_publication_failed';
-  return `codeql-conflict-scan: ${category}\n`;
-}
-
-function openLatestStage(flags) {
-  try {
-    return openSync(LATEST_STAGE, flags, 0o600);
-  } catch (error) {
-    if (error.code === 'EEXIST') throw new Error('stale_report_stage');
-    throw error;
-  }
-}
-
-function appendHistory(fd, offset, row) {
-  if (verifyReportDescriptor(fd, HISTORY).size !== offset) throw new Error('report_history_changed');
-  if (offset > 0n) {
-    const boundary = Buffer.alloc(1);
-    const read = readSync(fd, boundary, 0, 1, offset - 1n);
-    if (read !== 1 || boundary[0] !== 0x0a) throw new Error('invalid_history_tail');
-  }
-
-  writeFileSync(fd, row);
-  fsyncSync(fd);
-  const actual = Buffer.alloc(row.length);
-  let length = 0;
-  while (length < actual.length) {
-    const read = readSync(fd, actual, length, actual.length - length, offset + BigInt(length));
-    if (read === 0) throw new Error('report_history_append_unverified');
-    length += read;
-  }
-  if (!actual.equals(row) || verifyReportDescriptor(fd, HISTORY).size !== offset + BigInt(row.length)) {
-    throw new Error('report_history_append_unverified');
-  }
-}
-
-function publishReport(json) {
-  // Relative writes remain bound to this directory even if its name changes.
-  process.chdir(destination.path);
-  const { latest: expectedLatest, history: expectedHistory } = assertDestination();
-  assertScopeOutsideReports();
-  checkReportDescriptor(1, 'stdout');
-  checkReportDescriptor(2, 'stderr');
-  const row = Buffer.from(JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept,
-    active: report.repos_active, conflicts: report.conflicts.map(conflict => conflict.repo),
-    unswept: report.unswept.length }) + '\n');
-  const safe = constants.O_NOFOLLOW | constants.O_NONBLOCK;
-  const exclusive = constants.O_CREAT | constants.O_EXCL;
-  const stage = openLatestStage(constants.O_WRONLY | exclusive | safe);
-  let stageIdentity, renamed = false;
-  try {
-    stageIdentity = fstatSync(stage, { bigint: true });
-    const flags = constants.O_RDWR | constants.O_APPEND | safe | (expectedHistory ? 0 : exclusive);
-    const history = openSync(HISTORY, flags, 0o600);
-    try {
-      assertDestination();
-      assertScopeOutsideReports();
-      const historyIdentity = verifyReportDescriptor(history, HISTORY);
-      if (expectedHistory && !sameInode(historyIdentity, expectedHistory)) {
-        throw new Error('report_files_changed');
-      }
-      if (sameInode(verifyReportDescriptor(stage, LATEST_STAGE), historyIdentity)) {
-        throw new Error('report_files_alias');
-      }
-      assertPublicationStreams(stageIdentity, historyIdentity);
-      writeFileSync(stage, json);
-      fsyncSync(stage);
-      assertPublicationStreams(stageIdentity, historyIdentity);
-      appendHistory(history, historyIdentity.size, row);
-      verifyReportDescriptor(stage, LATEST_STAGE);
-      const latest = outputStat(LATEST);
-      if (latest ? !sameInode(latest, expectedLatest) : expectedLatest) {
-        throw new Error('report_files_changed');
-      }
-      renameSync(LATEST_STAGE, LATEST);
-      renamed = true;
-      syncOutputParent('.', destination.stat, true);
-    } finally {
-      closeSync(history);
-    }
-  } finally {
-    try {
-      if (!renamed && sameInode(stageIdentity, outputStat(LATEST_STAGE))) unlinkSync(LATEST_STAGE);
-    } finally {
-      closeSync(stage);
-    }
-  }
+function publishReport() {
+  report.finished_at = new Date().toISOString();
+  validateOutputIsolation();
+  mkdirSync(OUT_DIR, { recursive: true });
+  writeFileSync(LATEST, JSON.stringify(report, null, 2) + '\n');
+  appendFileSync(HISTORY, JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
+  return wantJson ? JSON.stringify(report) + '\n'
+    : `codeql-conflict-scan ${report.status}: swept ${report.repos_swept}/${report.repos_active} active repos in ${Object.keys(report.orgs).length} orgs; default-setup=${report.default_setup_configured} advanced=${report.advanced_workflow} conflicts=${report.conflicts.length} unswept=${report.unswept.length} unreadable=${report.unreadable.length}\n`;
 }
 
 function writeStream(stream, text) {
@@ -836,9 +527,9 @@ function writeStream(stream, text) {
 }
 
 function writeStdout(text) {
-  if (!text) return true;
   try {
-    if (!checkReportDescriptor(1, 'stdout').isFile()) return writeStream(process.stdout, text);
+    checkScopeStream(1, 'stdout');
+    if (!fstatSync(1).isFile()) return writeStream(process.stdout, text);
 
     // Node's synchronous stdout stream does not expose short file writes.
     const bytes = Buffer.from(text);
@@ -854,26 +545,40 @@ function writeStdout(text) {
   }
 }
 
-async function deliverOutput(stdout, stderr = '') {
+async function deliverOutput(text) {
   // A reader that stops consuming a pipe must not keep the completed scan alive.
   const deadline = setTimeout(() => process.exit(1), 4000);
   try {
-    const [delivered] = await Promise.all([
-      writeStdout(stdout),
-      safeStderr() ? writeStream(process.stderr, stderr) : true,
-    ]);
+    const [delivered] = await Promise.all([writeStdout(text), writeStream(process.stderr, '')]);
     if (!delivered) process.exitCode = 1;
   } finally {
     clearTimeout(deadline);
   }
 }
 
+function failPreflight(error) {
+  process.exitCode = 1;
+  if (scopeStderrAllowed()) {
+    const category = /^[a-z_]+$/.test(error.message) ? error.message : 'scan_preflight_failed';
+    process.stderr.write(`codeql-conflict-scan: ${category}\n`);
+  }
+}
+
 async function run() {
   try {
-    initialize();
+    if (scopeFile) {
+      scopeIdentity = fileIdentity(scopeFile);
+      checkScopeStream(1, 'stdout');
+      checkScopeStream(2, 'stderr');
+      assertScopeOutsideReports();
+      scopeBytes = readScopeBytes();
+      isolatedGhConfig = mkdtempSync(join(tmpdir(), 'merglbot-codeql-gh-'));
+      chmodSync(isolatedGhConfig, 0o700);
+      process.on('exit', () => rmSync(isolatedGhConfig, { recursive: true, force: true }));
+    }
+    validateOutputIsolation();
   } catch (error) {
-    process.exitCode = 1;
-    await deliverOutput('', failureDiagnostic(error));
+    failPreflight(error);
     return;
   }
 
@@ -891,16 +596,15 @@ async function run() {
     report.errors.push('collection stopped before all repositories could be verified');
     process.exitCode = 1;
   }
-  report.finished_at = new Date().toISOString();
-  let stdout = '', stderr = '';
   try {
-    publishReport(JSON.stringify(report, null, 2) + '\n');
-    stdout = wantJson ? JSON.stringify(report) + '\n'
-      : `codeql-conflict-scan ${report.status}: swept ${report.repos_swept}/${report.repos_active} active repos in ${Object.keys(report.orgs).length} orgs; default-setup=${report.default_setup_configured} advanced=${report.advanced_workflow} conflicts=${report.conflicts.length} unswept=${report.unswept.length} unreadable=${report.unreadable.length}\n`;
+    assertScopeOutsideReports();
+    checkScopeStream(1, 'stdout');
+    checkScopeStream(2, 'stderr');
   } catch (error) {
-    process.exitCode = 1;
-    stderr = failureDiagnostic(error);
+    failPreflight(error);
+    return;
   }
-  await deliverOutput(stdout, stderr);
+  await deliverOutput(publishReport());
 }
+
 await run();

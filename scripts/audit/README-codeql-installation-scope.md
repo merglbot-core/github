@@ -20,12 +20,12 @@ The ID and name above are synthetic test values. For a real canary, bind the
 approved organization and repository IDs to one installation grant. The caller
 must inject its short-lived installation token as `GH_TOKEN` and specify both
 `--installation-scope <file>` and `--output-dir <isolated-dir>`. The output
-directory and its report files must be separate from the scheduled reports.
-The output path must not contain a `..` component.
-Directory and file aliases are refused. The scope must already exist as a
-regular file outside the report paths. The scanner rejects a missing or
-dangling scope before creating its output directory. No token value belongs
-in the scope file or command arguments.
+directory must differ from the ordinary scheduled report location, including
+symlink aliases; existing symlinked report files are refused. No token
+value belongs in the scope file or command arguments.
+The scope must be an existing regular file of at most 64 KiB. Keep it separate
+from the scheduled and isolated report files and from both output streams.
+Replacing the scope file during a scan aborts report publication. Run the scan again after the replacement is complete.
 
 Before scanning, the tool refuses a missing `GH_TOKEN`, queries the
 installation-only `/installation/repositories` endpoint, and requires its

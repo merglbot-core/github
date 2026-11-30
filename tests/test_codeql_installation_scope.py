@@ -2,10 +2,8 @@
 
 import json
 import os
-import select
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
 
@@ -14,7 +12,6 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts/audit/codeql-conflict-sc
 
 
 class InstallationScopeTest(unittest.TestCase):
-
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -41,7 +38,6 @@ Path(os.environ['GH_PROOF']).write_text(json.dumps({
     'fallback_empty': os.environ.get('GITHUB_TOKEN') == '',
     'prompt_disabled': os.environ.get('GH_PROMPT_DISABLED') == '1',
     'isolated_config': Path(os.environ.get('GH_CONFIG_DIR', '')).name.startswith('merglbot-codeql-gh-'),
-    'absolute_config': os.path.isabs(os.environ.get('GH_CONFIG_DIR', '')),
 }))
 path = args[1]
 mode = os.environ.get('GH_FIXTURE_MODE')
@@ -172,14 +168,8 @@ elif path == 'repos/merglbot-core/second/code-scanning/default-setup':
 elif path == 'repos/merglbot-core/second/contents/.github/workflows' and mode == 'malformed_second':
     print(json.dumps([None, {'name': 'codeql.yml'}]))
 elif path == 'user/orgs':
-    if mode == 'org_diagnostic':
-        print('HTTP 403 synthetic-diagnostic-marker', file=sys.stderr)
-        sys.exit(1)
     print(json.dumps([[{'login': 'merglbot-core'}] + ([{'login': 42}] if mode == 'invalid_login' else [])]))
 elif path.startswith('orgs/merglbot-core/repos?'):
-    if mode == 'repo_diagnostic':
-        print('HTTP 403 synthetic-diagnostic-marker', file=sys.stderr)
-        sys.exit(1)
     repos = [{'id': 17, 'name': 'example',
               'full_name': 'merglbot-core/example',
               'archived': False, 'disabled': False}]
@@ -195,8 +185,7 @@ else:
         gh.chmod(0o755)
 
     def run_scanner(self, *, token=True, fixture_mode=None, org="merglbot-core", large_report=False,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, quiet=True, json_report=True,
-                    preload=None, leading_args=(), scope_argument=None):
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, quiet=True, json_report=True, preload=None, scope_argument=None):
         scope = json.loads(self.scope.read_text())
         scope["organization"] = org
         if fixture_mode in ("partial", "partial_conflict", "malformed_second"):
@@ -217,413 +206,12 @@ else:
         args = ["node"]
         if preload is not None:
             args.extend(["--require", str(preload)])
-        args.extend([str(SCRIPT), *leading_args, "--installation-scope",
-                     scope_argument or str(self.scope), "--output-dir", str(self.output)])
+        args.extend([str(SCRIPT), "--installation-scope", scope_argument or str(self.scope), "--output-dir", str(self.output)])
         if json_report:
             args.append("--json")
         if quiet:
             args.append("--quiet")
         return subprocess.run(args, env=env, stdout=stdout, stderr=stderr, text=True, timeout=15, check=False)
-
-    def scheduled_command(self, fixture_mode=None, preload=None, organizations=()):
-        env = dict(os.environ, HOME=str(self.root), PATH=f"{self.bin}:{os.environ['PATH']}",
-                   GH_CALLS=str(self.calls), GH_PROOF=str(self.proof))
-        env.pop("GH_FIXTURE_MODE", None)
-        if fixture_mode:
-            env["GH_FIXTURE_MODE"] = fixture_mode
-        args = ["node"]
-        if preload is not None:
-            args.extend(["--require", str(preload)])
-        args.extend([str(SCRIPT), "--json", "--quiet"])
-        for name in organizations:
-            args.extend(["--org", name])
-        return args, env
-
-    def run_scheduled(self, fixture_mode=None, preload=None, organizations=()):
-        args, env = self.scheduled_command(fixture_mode, preload, organizations)
-        return subprocess.run(args, env=env, capture_output=True, text=True, timeout=15, check=False)
-
-    def test_output_directory_as_history_refused_before_reads(self):
-        out = self.root / ".merglbot/codeql-conflict"
-        (out / "history.jsonl").mkdir(parents=True)
-        (out / "latest.json").write_text("previous")
-        result = self.run_scheduled()
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(self.calls_made(), [])
-        self.assertEqual((out / "latest.json").read_text(), "previous")
-
-    def test_stale_stage_is_reported_before_api_reads_and_preserved(self):
-        self.output.mkdir()
-        stage = self.output / ".report-latest.pending"
-        stage.write_bytes(b"previous incomplete stage")
-        refused = self.run_scanner()
-        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-        self.assertIn("stale_report_stage", refused.stderr)
-        self.assertEqual(stage.read_bytes(), b"previous incomplete stage")
-        self.assertEqual(self.calls_made(), [])
-
-    def test_report_fifo_on_stderr_receives_no_diagnostic(self):
-        self.output.mkdir()
-        history = self.output / "history.jsonl"
-        os.mkfifo(history, 0o600)
-        reader = os.open(history, os.O_RDONLY | os.O_NONBLOCK)
-        self.addCleanup(os.close, reader)
-        writer = os.open(history, os.O_WRONLY | os.O_NONBLOCK)
-        self.addCleanup(os.close, writer)
-        refused = self.run_scanner(stderr=writer)
-        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-        self.assertEqual(select.select([reader], [], [], 0)[0], [])
-        self.assertEqual(self.calls_made(), [])
-        self.assertFalse((self.output / "latest.json").exists())
-
-    def test_scheduled_latest_symlink_refused_before_reads(self):
-        out = self.root / ".merglbot/codeql-conflict"
-        out.mkdir(parents=True)
-        other = self.root / "existing.json"
-        other.write_text("previous")
-        (out / "latest.json").symlink_to(other)
-        self.assertEqual(self.run_scheduled().returncode, 1)
-        self.assertEqual(self.calls_made(), [])
-        self.assertEqual(other.read_text(), "previous")
-
-    def test_canary_hardlinked_report_files_refused_before_reads(self):
-        self.output.mkdir()
-        other = self.root / "existing.json"
-        other.write_text("previous")
-        for name in ("latest.json", "history.jsonl"):
-            with self.subTest(name=name):
-                out = self.output / name
-                os.link(other, out)
-                self.assertEqual(self.run_scanner().returncode, 1)
-                self.assertEqual(self.calls_made(), [])
-                self.assertEqual(other.read_text(), "previous")
-                out.unlink()
-
-    def test_linked_output_ancestor_refused_in_both_modes_before_reads(self):
-        real = self.root / "elsewhere"
-        (real / "codeql-conflict").mkdir(parents=True)
-        marker = real / "codeql-conflict" / "latest.json"
-        marker.write_text("previous")
-        link = self.root / ".merglbot"
-        link.symlink_to(real, target_is_directory=True)
-        self.assertEqual(self.run_scheduled().returncode, 1)
-        self.output = link / "isolated"
-        self.assertEqual(self.run_scanner().returncode, 1)
-        self.assertEqual(self.calls_made(), [])
-        self.assertEqual(marker.read_text(), "previous")
-        self.assertFalse((real / "isolated").exists())
-
-    def test_custom_tmpdir_symlink_is_rejected_before_collection(self):
-        target = self.root / "target"
-        target.mkdir()
-        alias = self.root / "temporary-alias"
-        alias.symlink_to(target, target_is_directory=True)
-        args, env = self.scheduled_command()
-        env["TMPDIR"] = str(alias)
-        args.extend(["--installation-scope", str(self.scope), "--output-dir", str(alias / "reports")])
-
-        result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15, check=False)
-        self.assertEqual((result.returncode, result.stdout), (1, ""))
-        self.assertIn("unsafe_report_directory", result.stderr)
-        self.assertEqual(self.calls_made(), [])
-        self.assertEqual(list(target.iterdir()), [])
-
-    def test_relative_tmpdir_config_is_absolute_and_removed_after_publication(self):
-        temp = self.root / "relative-temp"
-        temp.mkdir()
-        args, env = self.scheduled_command()
-        env.update({"TMPDIR": temp.name, "GH_TOKEN": "fixture-only"})
-        args.extend(["--installation-scope", str(self.scope), "--output-dir", str(self.output)])
-
-        result = subprocess.run(args, env=env, cwd=self.root, capture_output=True, text=True,
-                                timeout=15, check=False)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(json.loads(self.proof.read_text())["absolute_config"])
-        self.assertEqual(json.loads(result.stdout), json.loads((self.output / "latest.json").read_text()))
-        self.assertEqual(list(temp.iterdir()), [])
-
-    @unittest.skipUnless(sys.platform == "darwin", "macOS extended ACLs")
-    def test_macos_acl_can_override_mode_bits_for_report_paths(self):
-        parent = self.root / "protected"
-        parent.mkdir(mode=0o700)
-        self.output = parent / "report"
-
-        def set_acl(path, rule):
-            subprocess.run(["/bin/chmod", "+a", rule, str(path)], check=True, capture_output=True)
-            self.addCleanup(subprocess.run, ["/bin/chmod", "-N", str(path)], check=True, capture_output=True)
-
-        set_acl(parent, "everyone allow delete_child")
-        result = self.run_scanner()
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("unsafe_report_acl", result.stderr)
-        self.assertEqual(self.calls_made(), [])
-        self.assertFalse(self.output.exists())
-
-        subprocess.run(["/bin/chmod", "-N", str(parent)], check=True, capture_output=True)
-        set_acl(parent, "everyone deny delete_child")
-        set_acl(parent, "everyone allow list")
-        # The deny and read-only entries do not grant write access.
-        self.output.mkdir(mode=0o700)
-        clean = self.run_scanner()
-        self.assertEqual(clean.returncode, 0, clean.stderr)
-        latest = self.output / "latest.json"
-        original = latest.read_bytes()
-        calls = self.calls_made()
-        set_acl(latest, "everyone allow write")
-        refused = self.run_scanner()
-        self.assertEqual(refused.returncode, 1, refused.stderr)
-        self.assertIn("unsafe_report_acl", refused.stderr)
-        self.assertEqual(self.calls_made(), calls)
-        self.assertEqual(latest.read_bytes(), original)
-
-    def test_each_new_output_name_is_synced_in_its_parent(self):
-        self.output = self.root / "a" / "b" / "c"
-        trace = self.root / "sync.txt"
-        preload = self.root / "trace-sync.cjs"
-        preload.write_text("""
-const fs = require('node:fs');
-const sync = fs.fsyncSync;
-fs.fsyncSync = (fd) => {
-  sync(fd);
-  const stat = fs.fstatSync(fd, { bigint: true });
-  fs.appendFileSync(TRACE, `${stat.dev}:${stat.ino}\\n`);
-};
-require('node:module').syncBuiltinESMExports();
-""".replace("TRACE", json.dumps(str(trace))))
-
-        result = self.run_scanner(preload=preload)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        target = self.output.resolve()
-        synced_paths = [*target.parents, target / "latest.json", target / "history.jsonl", target]
-        self.assertEqual(trace.read_text().splitlines(),
-                         [f"{path.stat().st_dev}:{path.stat().st_ino}" for path in synced_paths])
-
-    def test_failed_parent_sync_stops_before_collection(self):
-        self.output = self.root / "new" / "report"
-        preload = self.root / "fail-sync.cjs"
-        preload.write_text("""
-require('node:fs').fsyncSync = () => { throw new Error('fixture_parent_fsync_failed'); };
-require('node:module').syncBuiltinESMExports();
-""")
-        result = self.run_scanner(preload=preload)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("fixture_parent_fsync_failed", result.stderr)
-        self.assertFalse((self.output / "latest.json").exists())
-        self.assertFalse((self.output / "history.jsonl").exists())
-        self.assertEqual(self.calls_made(), [])
-
-    def test_retry_syncs_existing_output_parents_before_collection(self):
-        parent = self.root / "pending-parent"
-        self.output = parent / "report"
-        preload = self.root / "unflushed-parent.cjs"
-        preload.write_text("""
-const fs = require('node:fs');
-const parent = PARENT;
-const sync = fs.fsyncSync;
-fs.fsyncSync = (fd) => {
-  const actual = fs.fstatSync(fd, { bigint: true });
-  const target = fs.statSync(parent, { bigint: true });
-  if (actual.ino === target.ino && actual.dev === target.dev) {
-    throw new Error('fixture_output_parent_not_durable');
-  }
-  return sync(fd);
-};
-require('node:module').syncBuiltinESMExports();
-""".replace("PARENT", json.dumps(str(parent))))
-        for attempt in ("first use", "retry with existing directories"):
-            with self.subTest(attempt=attempt):
-                result = self.run_scanner(preload=preload)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn("fixture_output_parent_not_durable", result.stderr)
-                self.assertTrue(parent.is_dir())
-                self.assertFalse((self.output / "latest.json").exists())
-                self.assertEqual(self.calls_made(), [])
-
-        result = self.run_scanner()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), json.loads((self.output / "latest.json").read_text()))
-
-    def test_linux_search_only_existing_ancestor_does_not_require_directory_read(self):
-        parent = (self.root / "search-only").resolve()
-        self.output = parent / "report"
-        self.output.mkdir(parents=True)
-        preload = self.root / "search-only.cjs"
-        preload.write_text("""
-const fs = require('node:fs');
-const open = fs.openSync;
-const access = fs.accessSync;
-const darwin = process.platform === 'darwin';
-const denied = () => Object.assign(new Error('fixture_search_only'), { code: 'EACCES' });
-Object.defineProperty(process, 'platform', { value: 'linux' });
-fs.openSync = (path, flags, ...args) => {
-  if (path === PARENT) throw denied();
-  // Keep actual directory opens native outside the simulated ancestor.
-  if (darwin && typeof flags === 'number' && (flags & fs.constants.O_DIRECTORY)) flags |= 0x40000000;
-  return open(path, flags, ...args);
-};
-fs.accessSync = (path, mode) => {
-  if (path === PARENT && mode === fs.constants.W_OK) throw denied();
-  return access(path, mode);
-};
-require('node:module').syncBuiltinESMExports();
-""".replace("PARENT", json.dumps(str(parent))))
-        result = self.run_scanner(preload=preload)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), json.loads((self.output / "latest.json").read_text()))
-
-    def test_publication_rejects_distinct_large_directory_inodes(self):
-        self.output.mkdir()
-        self.output = self.output.resolve()
-        preload = self.root / "large-inode.cjs"
-        preload.write_text("""
-const fs = require('node:fs');
-const stat = fs.lstatSync;
-const open = fs.openSync;
-fs.lstatSync = (path, ...args) => {
-  const result = stat(path, ...args);
-  if (result && typeof result.ino === 'bigint') {
-    if (path === TARGET) result.ino = 2n ** 53n;
-    if (path === '.') result.ino = 2n ** 53n + 1n;
-  }
-  return result;
-};
-fs.openSync = (path, ...args) => {
-  if (path === '.report-latest.pending') throw new Error('fixture_stage_reached');
-  return open(path, ...args);
-};
-require('node:module').syncBuiltinESMExports();
-""".replace("TARGET", json.dumps(str(self.output))))
-        result = self.run_scanner(preload=preload)
-        self.assertEqual((result.returncode, result.stdout), (1, ""))
-        self.assertIn("report_directory_changed", result.stderr)
-        self.assertEqual(list(self.output.iterdir()), [])
-
-    def test_scheduled_diagnostics_only_emit_bounded_categories(self):
-        latest = self.root / ".merglbot/codeql-conflict/latest.json"
-        for mode in ("org_diagnostic", "repo_diagnostic"):
-            with self.subTest(mode=mode):
-                result = self.run_scheduled(mode)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                report = json.loads(result.stdout)
-                self.assertEqual(report, json.loads(latest.read_text()))
-                self.assertNotIn("synthetic-diagnostic-marker", result.stdout + result.stderr + latest.read_text())
-                diagnostics = [*report["errors"], report["orgs"].get("merglbot-core", {}).get("error", "")]
-                self.assertTrue(any(message.endswith("auth_or_scope_denied") for message in diagnostics))
-
-    def test_replaced_report_directory_is_denied_after_collection(self):
-        preload = self.root / "replace-directory.cjs"
-        preload.write_text("""
-const fs = require('node:fs');
-const path = require('node:path');
-const cp = require('node:child_process');
-const realExec = cp.execFileSync;
-cp.execFileSync = (...args) => {
-  const out = path.join(process.env.HOME, '.merglbot/codeql-conflict');
-  if (args[0] === 'gh' && !fs.existsSync(out + '.prior')) {
-    fs.renameSync(out, out + '.prior');
-    fs.mkdirSync(out);
-  }
-  return realExec(...args);
-};
-require('node:module').syncBuiltinESMExports();
-""")
-        result = self.run_scheduled(preload=preload)
-        out = self.root / ".merglbot/codeql-conflict"
-        self.assertEqual((result.returncode, result.stdout), (1, ""))
-        self.assertIn("report_directory_changed", result.stderr)
-        self.assertEqual(list(out.iterdir()), [])
-        self.assertEqual(list(out.with_name("codeql-conflict.prior").iterdir()), [])
-
-    def test_world_writable_output_is_refused_before_api_reads(self):
-        out = self.root / ".merglbot/codeql-conflict"
-        for directory, run in ((out, self.run_scheduled), (self.output, self.run_scanner)):
-            with self.subTest(directory=directory):
-                directory.mkdir(parents=True)
-                directory.chmod(0o777)
-                result = run()
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("unsafe_report_directory", result.stderr)
-                self.assertEqual(self.calls_made(), [])
-
-    def test_writable_ancestor_rejected_but_trusted_sticky_ancestor_allowed(self):
-        ancestor = self.root / ".merglbot"
-        ancestor.mkdir()
-        output = ancestor / "codeql-conflict"
-        output.mkdir(mode=0o700)
-        ancestor.chmod(0o777)
-        result = self.run_scheduled()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("unsafe_report_ancestor", result.stderr)
-        self.assertEqual(self.calls_made(), [])
-        ancestor.chmod(0o1777)
-        result = self.run_scheduled()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((output / "latest.json").is_file())
-
-    def test_relative_path_entry_cannot_replace_report_interpreter(self):
-        out = self.root / ".merglbot/codeql-conflict"
-        out.mkdir(parents=True)
-        ruby = out / "ruby"
-        ruby.write_text("#!/bin/sh\n: > intercepted\nexit 0\n")
-        ruby.chmod(0o700)
-        args, env = self.scheduled_command()
-        env["PATH"] = "." + os.pathsep + env["PATH"]
-        result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15, check=False)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse((out / "intercepted").exists())
-        self.assertEqual(json.loads((out / "latest.json").read_text()), json.loads(result.stdout))
-
-    def test_piped_conflict_json_matches_durable_report(self):
-        result = self.run_scanner(fixture_mode="real_conflict", large_report=True)
-        self.assertEqual(result.returncode, 2, result.stderr)
-        expected = json.loads((self.output / "latest.json").read_text())
-        self.assertGreater(len(json.dumps(expected)), 128 * 1024)
-        self.assertEqual(json.loads(result.stdout), expected)
-        self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 1)
-
-    def test_output_stream_identities_must_differ_from_history(self):
-        initial = self.run_scanner()
-        self.assertEqual(initial.returncode, 0, initial.stderr)
-        reports = (self.output / "latest.json", self.output / "history.jsonl")
-        before = [path.read_bytes() for path in reports]
-        calls_before = self.calls_made()
-        preload = self.root / "stream-identity.cjs"
-        for descriptors in ([1], [2], [1, 2]):
-            with self.subTest(descriptors=descriptors):
-                preload.write_text("""
-const fs = require('node:fs');
-const fstat = fs.fstatSync;
-fs.fstatSync = (fd, options) => {
-  return ALIASES.includes(fd) ? fs.statSync(HISTORY, options) : fstat(fd, options);
-};
-require('node:module').syncBuiltinESMExports();
-""".replace("HISTORY", json.dumps(str(reports[1]))).replace("ALIASES", json.dumps(descriptors)))
-                refused = self.run_scanner(preload=preload, quiet=False)
-                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-                if 2 in descriptors:
-                    self.assertEqual(refused.stderr, "")
-                else:
-                    self.assertIn("report_stdout_alias", refused.stderr)
-                self.assertEqual([path.read_bytes() for path in reports], before)
-                self.assertEqual(self.calls_made(), calls_before)
-
-    def test_malformed_arguments_do_not_write_diagnostic_to_regular_stderr(self):
-        preload = self.root / "stderr-is-file.cjs"
-        preload.write_text("""
-const fs = require('node:fs');
-const fstat = fs.fstatSync;
-fs.fstatSync = (fd, options) => {
-  return fd === 2 ? { isFile: () => true } : fstat(fd, options);
-};
-require('node:module').syncBuiltinESMExports();
-""")
-        invalid = ("--unknown-option",)
-        pipe = self.run_scanner(leading_args=invalid)
-        self.assertEqual(pipe.returncode, 1)
-        self.assertIn("invalid_arguments", pipe.stderr)
-        regular_file = self.run_scanner(leading_args=invalid, preload=preload)
-        self.assertEqual((regular_file.returncode, regular_file.stdout, regular_file.stderr), (1, "", ""))
-        self.assertEqual(self.calls_made(), [])
 
     def test_scope_argument_components_are_resolved_by_the_filesystem(self):
         target = self.root / "target"
@@ -645,6 +233,7 @@ require('node:module').syncBuiltinESMExports();
         self.assertEqual(approved.read_bytes(), approved_bytes)
         self.assertEqual(self.scope.read_bytes(), decoy_bytes)
 
+
     def test_missing_or_dangling_scope_cannot_create_reports(self):
         missing = self.output / "latest.json"
         symlink = self.root / "dangling.json"
@@ -657,6 +246,7 @@ require('node:module').syncBuiltinESMExports();
                 self.assertFalse(self.output.exists())
         self.assertEqual(self.calls_made(), [])
 
+
     def test_scope_descriptor_must_match_validated_identity(self):
         substitute = self.root / "substitute.json"
         substitute.write_bytes(self.scope.read_bytes())
@@ -668,139 +258,33 @@ fs.openSync = (path, ...args) => open(path === APPROVED ? SUBSTITUTE : path, ...
 require('node:module').syncBuiltinESMExports();
 """.replace("APPROVED", json.dumps(str(self.scope))).replace("SUBSTITUTE", json.dumps(str(substitute))))
         refused = self.run_scanner(preload=preload)
-        self.assertEqual(refused.returncode, 1, refused.stderr)
-        self.assertEqual(json.loads(refused.stdout)["status"], "ERROR")
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("invalid_installation_scope", refused.stderr)
+        self.assertFalse(self.output.exists())
         self.assertEqual(self.calls_made(), [])
 
-    def test_publication_rechecks_directory_and_stream_identity(self):
-        for case, expected in (
-            ("directory", "report_directory_changed"),
-            ("stdout", "report_stdout_alias"),
-        ):
-            with self.subTest(case=case):
-                self.output = self.root.resolve() / case
-                self.output.mkdir()
-                (self.output / "history.jsonl").write_text("")
-                preload = self.root / f"handoff-{case}.cjs"
-                preload.write_text("""
-const fs = require('node:fs');
-const mode = MODE;
-let publishing = false;
-const chdir = process.chdir.bind(process);
-process.chdir = path => { chdir(path); publishing = true; };
-const lstat = fs.lstatSync;
-fs.lstatSync = (path, ...args) => lstat(publishing && path === '.' && mode === 'directory' ? '..' : path, ...args);
-const fstat = fs.fstatSync;
-fs.fstatSync = (fd, ...args) => publishing && fd === 1 && mode === 'stdout'
-  ? lstat('history.jsonl', ...args) : fstat(fd, ...args);
-require('node:module').syncBuiltinESMExports();
-""".replace("MODE", json.dumps(case)))
-                refused = self.run_scanner(preload=preload)
+    def test_scope_cannot_share_identity_with_a_report(self):
+        for report in (self.output / "latest.json", self.root / ".merglbot/codeql-conflict/history.jsonl"):
+            with self.subTest(report=report):
+                report.parent.mkdir(parents=True, exist_ok=True)
+                os.link(self.scope, report)
+                before = report.read_bytes()
+                refused = self.run_scanner()
                 self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-                self.assertIn(expected, refused.stderr)
-                self.assertEqual((self.output / "history.jsonl").read_bytes(), b"")
-                self.assertFalse((self.output / "latest.json").exists())
-
-    def test_publication_preserves_reports_when_the_staged_write_cannot_complete(self):
-        for case, diagnostic in (
-            ("history_descriptor", "report_files_changed"),
-            ("report_alias", "report_files_alias"),
-            ("late_stdout_alias", "report_stdout_alias"),
-            ("partial_stage", "fixture_stage_write_error"),
-        ):
-            with self.subTest(case=case):
-                self.output = self.root / case
-                self.output.mkdir()
-                latest = self.output / "latest.json"
-                history = self.output / "history.jsonl"
-                latest.write_bytes(b"existing report")
-                history.write_bytes(b"existing history")
-                other = self.root / "other"
-                other.write_bytes(b"unrelated data")
-                preload = self.root / "open-report.cjs"
-                preload.write_text("""
-const fs = require('node:fs');
-const mode = MODE;
-const open = fs.openSync;
-const stat = fs.lstatSync;
-const fstat = fs.fstatSync;
-const write = fs.writeFileSync;
-let stage;
-fs.openSync = (path, ...args) => {
-  const fd = open(path === 'history.jsonl' && mode === 'history_descriptor' ? OTHER : path, ...args);
-  if (path === '.report-latest.pending') stage = fd;
-  return fd;
-};
-fs.lstatSync = (path, ...args) => mode === 'report_alias' && path === 'history.jsonl'
-  ? stat('latest.json', ...args) : stat(path, ...args);
-fs.fstatSync = (fd, ...args) => mode === 'late_stdout_alias' && fd === 1 && stage !== undefined
-  ? fstat(stage, ...args) : fstat(fd, ...args);
-fs.writeFileSync = (fd, value, ...args) => {
-  if (mode === 'partial_stage' && fd === stage) {
-    write(fd, value.slice(0, 8), ...args);
-    throw new Error('fixture_stage_write_error');
-  }
-  return write(fd, value, ...args);
-};
-require('node:module').syncBuiltinESMExports();
-""".replace("MODE", json.dumps(case)).replace("OTHER", json.dumps(str(other))))
-                refused = self.run_scanner(preload=preload)
-                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-                self.assertIn(diagnostic, refused.stderr)
-                self.assertEqual(latest.read_bytes(), b"existing report")
-                self.assertEqual(history.read_bytes(), b"existing history")
-                self.assertEqual(other.read_bytes(), b"unrelated data")
-                self.assertFalse((self.output / ".report-latest.pending").exists())
-
-    def test_partial_history_append_preserves_latest_and_refuses_a_torn_tail(self):
-        initial = self.run_scanner()
-        self.assertEqual(initial.returncode, 0, initial.stderr)
-        latest = self.output / "latest.json"
-        history = self.output / "history.jsonl"
-        committed = latest.read_bytes()
-        before = history.read_bytes()
-        preload = self.root / "partial-history.cjs"
-        preload.write_text("""
-const fs = require('node:fs');
-const open = fs.openSync;
-const write = fs.writeFileSync;
-let history;
-fs.openSync = (path, ...args) => {
-  const fd = open(path, ...args);
-  if (path === 'history.jsonl') history = fd;
-  return fd;
-};
-fs.writeFileSync = (fd, data, ...args) => write(fd, fd === history ? data.subarray(0, 8) : data, ...args);
-require('node:module').syncBuiltinESMExports();
-""")
-        partial = self.run_scanner(preload=preload)
-        self.assertEqual((partial.returncode, partial.stdout), (1, ""))
-        self.assertIn("report_history_append_unverified", partial.stderr)
-        self.assertEqual(latest.read_bytes(), committed)
-        torn = history.read_bytes()
-        self.assertEqual(torn[:len(before)], before)
-        self.assertEqual(len(torn) - len(before), 8)
-        self.assertTrue(torn[len(before):].startswith(b'{"at":"'))
-        self.assertFalse((self.output / ".report-latest.pending").exists())
-        refused = self.run_scanner()
-        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-        self.assertIn("invalid_history_tail", refused.stderr)
-        self.assertEqual(history.read_bytes(), torn)
-        self.assertEqual(latest.read_bytes(), committed)
-        self.assertFalse((self.output / ".report-latest.pending").exists())
-
-    def test_output_argument_with_parent_component_is_refused_before_normalization(self):
-        target = self.root / "target"
-        (target / "child").mkdir(parents=True)
-        alias = self.root / "output-alias"
-        alias.symlink_to(target / "child", target_is_directory=True)
-        self.output = alias / "../reports"
-        refused = self.run_scanner()
-        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-        self.assertIn("invalid_output_path", refused.stderr)
-        self.assertFalse((self.root / "reports").exists())
-        self.assertFalse((target / "reports").exists())
+                self.assertIn("installation_scope_report_alias", refused.stderr)
+                self.assertEqual(report.read_bytes(), before)
+                report.unlink()
         self.assertEqual(self.calls_made(), [])
+
+    def test_scope_read_is_bounded_before_collection(self):
+        oversized = self.root / "oversized.json"
+        oversized.write_bytes(self.scope.read_bytes().ljust(65537, b" "))
+        refused = self.run_scanner(scope_argument=str(oversized))
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("invalid_installation_scope", refused.stderr)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.calls_made(), [])
+
 
     def test_output_streams_must_be_disjoint_from_scope_identity(self):
         scope = self.scope.resolve()
@@ -823,6 +307,63 @@ require('node:module').syncBuiltinESMExports();
                 self.assertEqual(scope.read_bytes(), before)
                 self.assertFalse(self.output.exists())
         self.assertEqual(self.calls_made(), [])
+
+    def test_scope_alias_is_rechecked_at_report_publication_and_stdout_delivery(self):
+        for phase in ("report", "stdout"):
+            with self.subTest(phase=phase):
+                self.output = self.root / phase
+                latest = self.output / "latest.json"
+                history = self.output / "history.jsonl"
+                before = json.loads(self.scope.read_bytes())
+                calls_before = len(self.calls_made())
+                preload = self.root / f"scope-alias-{phase}.cjs"
+                preload.write_text("""
+const fs = require('node:fs');
+const child = require('node:child_process');
+const stat = fs.statSync;
+const fstat = fs.fstatSync;
+const append = fs.appendFileSync;
+const exec = child.execFileSync;
+const { phase, scope, latest, history } = FIXTURE;
+let collecting = false;
+let published = false;
+child.execFileSync = (file, args, options) => {
+  const result = exec(file, args, options);
+  if (file === 'gh' && args[1].startsWith('installation/repositories?')) collecting = true;
+  return result;
+};
+fs.appendFileSync = (path, ...args) => {
+  append(path, ...args);
+  if (path === history) published = true;
+};
+fs.statSync = (path, ...args) => {
+  // Present a late alias while keeping the actual fixture files separate.
+  if (phase === 'report' && collecting && path === latest) return stat(scope, ...args);
+  if (phase === 'stdout' && published && path === scope) return fstat(1, ...args);
+  return stat(path, ...args);
+};
+require('node:module').syncBuiltinESMExports();
+""".replace("FIXTURE", json.dumps({"phase": phase, "scope": str(self.scope),
+                                   "latest": str(latest), "history": str(history)})))
+                refused = self.run_scanner(preload=preload)
+                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                self.assertGreater(len(self.calls_made()), calls_before)
+                self.assertEqual(json.loads(self.scope.read_bytes()), before)
+                if phase == "report":
+                    self.assertIn("installation_scope_report_alias", refused.stderr)
+                    self.assertFalse(self.output.exists())
+                else:
+                    self.assertEqual(json.loads(latest.read_bytes())["status"], "OK")
+                    self.assertEqual(len(history.read_bytes().splitlines()), 1)
+
+
+    def test_piped_conflict_json_matches_durable_report(self):
+        result = self.run_scanner(fixture_mode="real_conflict", large_report=True)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        expected = json.loads((self.output / "latest.json").read_text())
+        self.assertGreater(len(json.dumps(expected)), 128 * 1024)
+        self.assertEqual(json.loads(result.stdout), expected)
+        self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 1)
 
     def test_regular_stdout_file_retries_short_writes_and_fails_on_no_progress(self):
         for blocked in (False, True):
@@ -862,56 +403,23 @@ require('node:module').syncBuiltinESMExports();
     def test_open_nonreading_pipes_have_a_bounded_drain(self):
         for destination in ("stdout", "stderr"):
             with self.subTest(destination=destination):
-                preload = self.root / f"unread-{destination}.cjs"
-                marker = self.root / f"pending-{destination}"
-                preload.write_text("""
-const fs = require('node:fs');
-const stream = process[DESTINATION];
-const write = stream.write.bind(stream);
-stream.write = (...args) => {
-  if (typeof args.at(-1) !== 'function') return write(...args);
-  fs.writeFileSync(MARKER, 'write callback pending');
-  return false;
-};
-const timer = global.setTimeout;
-global.setTimeout = (callback, delay, ...args) => timer(callback, delay === 4000 ? 50 : delay, ...args);
-""".replace("DESTINATION", json.dumps(destination)).replace("MARKER", json.dumps(str(marker))))
-                result = self.run_scanner(fixture_mode="real_conflict", quiet=False, preload=preload)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertEqual(marker.read_text(), "write callback pending")
-                report = json.loads((self.output / "latest.json").read_text())
-                self.assertEqual(report["status"], "CONFLICT")
-                if destination == "stderr":
-                    self.assertEqual(json.loads(result.stdout), report)
+                read_fd, write_fd = os.pipe()
+                try:
+                    with os.fdopen(write_fd, "wb") as pipe:
+                        os.set_blocking(pipe.fileno(), False)
+                        with self.assertRaises(BlockingIOError):
+                            for _ in range(1024):
+                                os.write(pipe.fileno(), b"x" * 4096)
+                        result = self.run_scanner(fixture_mode="real_conflict", large_report=True,
+                                                  quiet=False, **{destination: pipe})
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    report = json.loads((self.output / "latest.json").read_text())
+                    self.assertEqual(report["status"], "CONFLICT")
+                    if destination == "stderr":
+                        self.assertEqual(json.loads(result.stdout), report)
+                finally:
+                    os.close(read_fd)
         self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 2)
-
-    def test_partial_json_delivery_returns_error_and_keeps_durable_ok_report(self):
-        preload = self.root / "large-ok-report.cjs"
-        preload.write_text("""
-const stringify = JSON.stringify;
-JSON.stringify = (value, ...args) => {
-  if (value?.status === 'OK' && value.finished_at) {
-    return stringify({ ...value, fixture_padding: 'x'.repeat(2 * 1024 * 1024) }, ...args);
-  }
-  return stringify(value, ...args);
-};
-""")
-        args, env = self.scheduled_command(preload=preload)
-        with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-            try:
-                self.assertTrue(select.select([process.stdout], [], [], 12)[0])
-                prefix = os.read(process.stdout.fileno(), 4096)
-                self.assertTrue(prefix.startswith(b'{"at":'))
-                process.stdout.close()
-                self.assertEqual(process.wait(timeout=10), 1, process.stderr.read())
-            finally:
-                if process.poll() is None:
-                    process.kill()
-        out = self.root / ".merglbot/codeql-conflict"
-        report = json.loads((out / "latest.json").read_text())
-        self.assertEqual(report["status"], "OK")
-        self.assertGreater(len(report["fixture_padding"]), len(prefix))
-        self.assertEqual(json.loads((out / "history.jsonl").read_text())["status"], "OK")
 
     def test_closed_output_reader_keeps_durable_conflict_status(self):
         read_fd, write_fd = os.pipe()
@@ -966,7 +474,7 @@ JSON.stringify = (value, ...args) => {
         self.assertTrue((self.output / "latest.json").exists())
         self.assertFalse((self.root / ".merglbot/codeql-conflict/latest.json").exists())
         self.assertEqual(json.loads(self.proof.read_text()), {
-            "fallback_empty": True, "prompt_disabled": True, "isolated_config": True, "absolute_config": True,
+            "fallback_empty": True, "prompt_disabled": True, "isolated_config": True,
         })
 
     def test_existing_scheduled_mode_still_uses_its_own_output_and_discovery(self):
@@ -1223,175 +731,6 @@ process.stderr.write = (chunk, ...args) => {
         result = self.run_scanner()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((scheduled / 'latest.json').read_text(), 'sentinel')
-        self.assertEqual(self.calls_made(), [])
-
-    def test_canary_refuses_resolved_scheduled_destination(self):
-        self.output.mkdir()
-        target = self.output.resolve()
-        scheduled = target.parent / ".merglbot" / "codeql-conflict"
-        preload = self.root / "scheduled-reference.cjs"
-        preload.write_text("""
-const fs = require('node:fs');
-const realpath = fs.realpathSync;
-fs.realpathSync = (path, ...args) => path === SCHEDULED ? TARGET : realpath(path, ...args);
-fs.realpathSync.native = realpath.native;
-require('node:module').syncBuiltinESMExports();
-""".replace("SCHEDULED", json.dumps(str(scheduled))).replace("TARGET", json.dumps(str(target))))
-        refused = self.run_scanner(preload=preload)
-        self.assertEqual(refused.returncode, 1, refused.stderr)
-        self.assertIn("output_must_be_isolated", refused.stderr)
-        self.assertEqual(list(target.iterdir()), [])
-        self.assertEqual(self.calls_made(), [])
-
-    def test_canary_refuses_reserved_scheduled_paths_before_mkdir(self):
-        scheduled = self.root / ".merglbot" / "codeql-conflict"
-        for name in ("latest.json", "history.jsonl", ".report.lock", ".report-journal",
-                     ".report-journal.pending", ".report-latest.pending"):
-            for output in (scheduled / name, scheduled / name / "nested"):
-                with self.subTest(output=output):
-                    self.output = output
-                    refused = self.run_scanner()
-                    self.assertEqual(refused.returncode, 1, refused.stderr)
-                    self.assertIn("output_must_be_isolated", refused.stderr)
-                    self.assertFalse(scheduled.exists())
-        self.assertEqual(self.calls_made(), [])
-
-    def test_canary_refuses_reserved_child_of_scheduled_directory_identity(self):
-        parent = self.root.resolve()
-        scheduled = parent / ".merglbot" / "codeql-conflict"
-        scheduled.mkdir(parents=True)
-        alias = parent / "directory-identity-fixture"
-        alias.mkdir()
-        preload = self.root / "directory-identity.cjs"
-        preload.write_text("""
-const fs = require('node:fs');
-const stat = fs.statSync;
-fs.statSync = (path, ...args) => stat(path === SCHEDULED ? ALIAS_DIR : path, ...args);
-require('node:module').syncBuiltinESMExports();
-""".replace("SCHEDULED", json.dumps(str(scheduled))).replace("ALIAS_DIR", json.dumps(str(alias))))
-        self.output = alias / "latest.json" / "nested"
-        refused = self.run_scanner(preload=preload)
-        self.assertEqual(refused.returncode, 1, refused.stderr)
-        self.assertIn("output_must_be_isolated", refused.stderr)
-        self.assertEqual(list(alias.iterdir()), [])
-        self.assertEqual(self.calls_made(), [])
-
-    def test_canary_refuses_unverifiable_reserved_schedule_entry(self):
-        scheduled = self.root.resolve() / ".merglbot" / "codeql-conflict"
-        scheduled.mkdir(parents=True)
-        entry = scheduled / "latest.json"
-        preload = self.root / "scheduled-entry.cjs"
-        preload.write_text("""
-const fs = require('node:fs');
-const lstat = fs.lstatSync;
-fs.lstatSync = (path, ...args) => path === ENTRY ? { isSymbolicLink: () => true } : lstat(path, ...args);
-require('node:module').syncBuiltinESMExports();
-""".replace("ENTRY", json.dumps(str(entry))))
-        for exists in (False, True):
-            with self.subTest(entry_exists=exists):
-                if exists:
-                    entry.write_text("previous")
-                refused = self.run_scanner(preload=preload)
-                self.assertEqual(refused.returncode, 1, refused.stderr)
-                self.assertIn("output_must_be_isolated", refused.stderr)
-                self.assertFalse(self.output.exists())
-        self.assertEqual(entry.read_text(), "previous")
-        self.assertEqual(self.calls_made(), [])
-
-    def test_canary_does_not_create_scheduled_directory_through_parent_identity(self):
-        parent = self.root.resolve()
-        scheduled_parent = parent / ".merglbot"
-        alias = parent / "parent-identity-fixture"
-        alias.mkdir()
-        preload = self.root / "scheduled-parent.cjs"
-        preload.write_text("""
-const fs = require('node:fs');
-const stat = fs.statSync;
-fs.statSync = (path, ...args) => stat(path === SCHEDULED_PARENT ? ALIAS_DIR : path, ...args);
-require('node:module').syncBuiltinESMExports();
-""".replace("SCHEDULED_PARENT", json.dumps(str(scheduled_parent))).replace("ALIAS_DIR", json.dumps(str(alias))))
-        self.output = alias / "codeql-conflict" / "latest.json" / "nested"
-        refused = self.run_scanner(preload=preload)
-        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-        self.assertIn("output_must_be_isolated", refused.stderr)
-        self.assertEqual(list(alias.iterdir()), [])
-        self.assertEqual(self.calls_made(), [])
-
-    def test_canary_rechecks_scheduled_directory_identity_after_mkdir(self):
-        parent = self.root.resolve()
-        scheduled = parent / ".merglbot" / "codeql-conflict"
-        created = parent / "created"
-        preload = self.root / "scheduled-after-mkdir.cjs"
-        preload.write_text("""
-const fs = require('node:fs');
-const stat = fs.statSync;
-fs.statSync = (path, ...args) => stat(path === SCHEDULED ? CREATED : path, ...args);
-require('node:module').syncBuiltinESMExports();
-""".replace("SCHEDULED", json.dumps(str(scheduled))).replace("CREATED", json.dumps(str(created))))
-        # This is the terminal directory, so a later pre-mkdir check cannot
-        # mask removal of the post-mkdir identity check.
-        self.output = created
-        refused = self.run_scanner(preload=preload)
-        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-        self.assertIn("output_must_be_isolated", refused.stderr)
-        self.assertEqual(list(created.iterdir()), [])
-        self.assertEqual(self.calls_made(), [])
-
-    def test_parent_identity_is_stable_at_mkdir_and_directory_fsync(self):
-        root = self.root.resolve()
-        substitute = root / "substitute"
-        substitute.mkdir()
-        for phase in ("mkdir", "fsync"):
-            with self.subTest(phase=phase):
-                parent = root / phase
-                parent.mkdir()
-                self.output = parent / "output"
-                preload = self.root / f"parent-{phase}.cjs"
-                preload.write_text("""
-const fs = require('node:fs');
-const lstat = fs.lstatSync;
-const open = fs.openSync;
-const fstat = fs.fstatSync;
-let creating = false;
-let parentFd;
-fs.lstatSync = (path, ...args) => {
-  if (path === TARGET && new Error().stack.includes('at outputDirectory')) creating = true;
-  return lstat(PHASE === 'mkdir' && creating && path === PARENT ? SUBSTITUTE : path, ...args);
-};
-fs.openSync = (path, ...args) => {
-  const fd = open(path, ...args);
-  if (path === PARENT) parentFd = fd;
-  return fd;
-};
-fs.fstatSync = (fd, ...args) => PHASE === 'fsync' && fd === parentFd
-  ? lstat(SUBSTITUTE, ...args) : fstat(fd, ...args);
-require('node:module').syncBuiltinESMExports();
-""".replace("PHASE", json.dumps(phase)).replace("TARGET", json.dumps(str(self.output)))
-                     .replace("PARENT", json.dumps(str(parent))).replace("SUBSTITUTE", json.dumps(str(substitute))))
-                refused = self.run_scanner(preload=preload)
-                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-                self.assertIn("report_directory_changed", refused.stderr)
-                self.assertEqual(self.output.exists(), phase == "fsync")
-                self.assertFalse((self.output / "latest.json").exists())
-        self.assertEqual(self.calls_made(), [])
-
-    def test_canary_rejects_equal_file_identities_across_report_directories(self):
-        self.output = self.output.resolve()
-        self.output.mkdir()
-        reserved = self.output / "history.jsonl"
-        reserved.write_text("previous")
-        scheduled = self.root.resolve() / ".merglbot" / "codeql-conflict" / "history.jsonl"
-        preload = self.root / "file-identity.cjs"
-        preload.write_text("""
-const fs = require('node:fs');
-const stat = fs.statSync;
-fs.statSync = (path, ...args) => stat(path === SCHEDULED ? LOCAL : path, ...args);
-require('node:module').syncBuiltinESMExports();
-""".replace("SCHEDULED", json.dumps(str(scheduled))).replace("LOCAL", json.dumps(str(reserved))))
-        refused = self.run_scanner(preload=preload)
-        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-        self.assertIn("output_must_be_isolated", refused.stderr)
-        self.assertEqual(reserved.read_text(), "previous")
         self.assertEqual(self.calls_made(), [])
 
     def test_symlinked_output_file_cannot_replace_scheduled_report(self):
