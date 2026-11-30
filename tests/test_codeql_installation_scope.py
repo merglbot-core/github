@@ -345,6 +345,33 @@ else:
         for name in ("latest.json", "history.jsonl", ".report-journal"):
             self.assertFalse((self.output / name).exists())
 
+    def test_promotion_rechecks_scope_after_reading_staged_report(self):
+        self.output.mkdir()
+        trace = self.output / "validation-order"
+        preload = self.root / "validation-order.rb"
+        preload.write_text("""
+TracePoint.new(:call, :return) do |event|
+  next unless defined?(ReportPublication) && ReportPublication.equal?(event.self)
+
+  name = event.method_id
+  if event.event == :return && %i[recovery_tail verify_report_payload assert_scope_snapshot].include?(name)
+    File.open('validation-order', 'a') { |log| log.puts(name) }
+  elsif event.event == :call && name == :rename_durably && event.binding.local_variable_get(:destination) == 'latest.json'
+    File.open('validation-order', 'a') { |log| log.puts('promote_latest') }
+  end
+end.enable
+""")
+        args = [*self.publisher_command(self.output, preload),
+                *self.scope_arguments(self.scope, self.root / "scheduled")]
+        result = subprocess.run(args, cwd=self.output, input=self.report_input(self.report_time("first")),
+                                capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(trace.read_text().splitlines()[-4:],
+                         ["recovery_tail", "verify_report_payload", "assert_scope_snapshot", "promote_latest"])
+        latest = json.loads((self.output / "latest.json").read_bytes())
+        history, = (self.output / "history.jsonl").read_text().splitlines()
+        self.assertEqual(latest["at"], json.loads(history)["at"])
+
     def test_invalid_report_timestamps_leave_committed_files_unchanged(self):
         out = self.root / "publisher"
         out.mkdir()

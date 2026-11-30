@@ -189,7 +189,9 @@ module ReportPublication
     assert_safe_acl(REPORT_FILES.select { |file| checked_stat(file) })
   end
 
-  def scope_revision(stat)
+  def file_revision(stat)
+    return unless stat
+
     times = [stat.mtime, stat.ctime].map { |time| time.to_i * 1_000_000_000 + time.nsec }
     [stat.dev, stat.ino, stat.size, *times].map(&:to_s)
   end
@@ -201,13 +203,13 @@ module ReportPublication
     expected = scope.fetch(:revision)
     File.open(path, File::RDONLY | File::NONBLOCK) do |file|
       stat = file.stat
-      unless stat.file? && stat.size <= SCOPE_MAX_BYTES && scope_revision(stat) == expected
+      unless stat.file? && stat.size <= SCOPE_MAX_BYTES && file_revision(stat) == expected
         raise 'invalid_installation_scope'
       end
 
       content = file.read(SCOPE_MAX_BYTES + 1) || ''
       unless content.bytesize == stat.size && Digest::SHA256.hexdigest(content) == scope.fetch(:digest) &&
-             scope_revision(file.stat) == expected && scope_revision(File.stat(path)) == expected
+             file_revision(file.stat) == expected && file_revision(File.stat(path)) == expected
         raise 'invalid_installation_scope'
       end
     end
@@ -244,11 +246,17 @@ module ReportPublication
     bytes
   end
 
-  def read_report_file(path, expected, limit: MAX_BYTES)
+  def read_report_file(path, expected, limit: MAX_BYTES, revision_error: 'report_files_changed')
+    revision = file_revision(expected)
     File.open(path, File::RDONLY | OPEN_SAFE) do |file|
-      raise 'report_files_changed' unless inode(file.stat) == inode(expected)
+      raise revision_error unless file_revision(file.stat) == revision
 
-      bounded(file.read(limit + 1) || '', limit)
+      bytes = bounded(file.read(limit + 1) || '', limit)
+      unless file_revision(file.stat) == revision && file_revision(checked_stat(path)) == revision
+        raise revision_error
+      end
+
+      bytes
     end
   end
 
@@ -364,17 +372,18 @@ module ReportPublication
     unless stat && inode(stat) == identity && stat.size == length
       raise 'report_transaction_unverified'
     end
-    bytes = read_report_file(path, stat)
+    bytes = read_report_file(path, stat, revision_error: 'report_transaction_unverified')
     unless bytes.bytesize == length && Digest::SHA256.hexdigest(bytes) == digest
       raise 'report_transaction_unverified'
     end
 
-    bytes
+    [bytes, file_revision(stat)]
   end
 
   def verify_staged_report(record, end_offset, row)
-    staged = JSON.parse(verify_report_payload(LATEST_STAGE, record.fetch('new_latest'),
-                                             record.fetch('latest_size'), record.fetch('latest_sha256')))
+    bytes, = verify_report_payload(LATEST_STAGE, record.fetch('new_latest'),
+                                   record.fetch('latest_size'), record.fetch('latest_sha256'))
+    staged = JSON.parse(bytes)
     unless staged.is_a?(Hash) && staged[HISTORY_END_OFFSET] == end_offset.to_s &&
            (JSON.generate(report_history_row(staged)) + "\n").b == row
       raise 'report_transaction_unverified'
@@ -394,6 +403,15 @@ module ReportPublication
     raise 'report_history_changed' unless appended && appended.bytesize == length && history.size == size
 
     appended
+  end
+
+  def promote_staged_report(stage_revision, history_revision, bindings, scope)
+    assert_scope_snapshot(scope)
+    assert_file_identities(bindings, 'report_files_changed')
+    raise 'report_history_changed' unless file_revision(checked_stat(HISTORY)) == history_revision
+    raise 'report_files_changed' unless file_revision(checked_stat(LATEST_STAGE)) == stage_revision
+
+    rename_durably(LATEST_STAGE, LATEST)
   end
 
   def recover(history, lock_identity, expected_journal: nil, expected_payload: nil)
@@ -490,14 +508,15 @@ module ReportPublication
       adopted_bytes = JSON.pretty_generate(baseline) + "\n"
       adopted = durable_stage(LATEST_STAGE, adopted_bytes, lock_identity)
       assert_destination(path, expected)
-      assert_scope_snapshot(scope)
-      assert_file_identities({ HISTORY => inode(history.stat), LATEST => old_latest, LATEST_STAGE => adopted,
-                               LOCK => lock_identity },
-                             'report_files_changed')
-
       raise 'report_history_changed' unless history.size == offset
-      verify_report_payload(LATEST_STAGE, adopted, adopted_bytes.bytesize, Digest::SHA256.hexdigest(adopted_bytes))
-      rename_durably(LATEST_STAGE, LATEST)
+
+      bindings = { HISTORY => inode(history.stat), LATEST => old_latest, LATEST_STAGE => adopted,
+                   LOCK => lock_identity }
+      assert_file_identities(bindings, 'report_files_changed')
+      history_revision = file_revision(history.stat)
+      _, stage_revision = verify_report_payload(LATEST_STAGE, adopted, adopted_bytes.bytesize,
+                                                Digest::SHA256.hexdigest(adopted_bytes))
+      promote_staged_report(stage_revision, history_revision, bindings, scope)
       old_latest = adopted
     end
     end_offset = offset + row.bytesize
@@ -530,11 +549,16 @@ module ReportPublication
       raise 'report_history_changed' unless history.size == end_offset
       assert_destination(path, expected)
       assert_isolated(isolation, opened: [history])
-      assert_scope_snapshot(scope)
       assert_file_identities(transaction_bindings, 'report_files_changed')
-      verify_report_payload(LATEST_STAGE, new_latest, record[:latest_size], record[:latest_sha256])
 
-      rename_durably(LATEST_STAGE, LATEST)
+      history_revision = file_revision(history.stat)
+      unless recovery_tail(history, offset, row, record[:prefix_sha256]) == row.b &&
+             file_revision(history.stat) == history_revision
+        raise 'report_history_changed'
+      end
+      _, stage_revision = verify_report_payload(LATEST_STAGE, new_latest, record[:latest_size],
+                                                record[:latest_sha256])
+      promote_staged_report(stage_revision, history_revision, transaction_bindings, scope)
     rescue StandardError
       recovery = recover(history, lock_identity, expected_journal: journal, expected_payload: journal_payload)
       return end_offset if recovery == :committed
