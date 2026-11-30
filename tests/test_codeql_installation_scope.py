@@ -47,6 +47,10 @@ if path.startswith('installation/repositories?'):
         before = scope.read_bytes()
         scope.write_bytes(before.replace(b'example', b'changed') if mode == 'scope_edited'
                           else before.ljust(65537, b' '))
+    if mode == 'scope_refreshed':
+        scope = Path(os.environ['GH_SCOPE_FIXTURE'])
+        version = scope.stat()
+        os.utime(scope, ns=(version.st_atime_ns, version.st_mtime_ns + 1_000_000_000))
     repo_id = 18 if mode == 'mismatch' else 17
     repos = [{'id': repo_id, 'name': 'example', 'full_name': 'merglbot-core/example',
               'archived': False, 'disabled': False}]
@@ -247,6 +251,15 @@ else:
         self.assertFalse(self.output.exists())
         self.assertEqual(self.calls_made(), [])
 
+    def test_scope_revision_must_match_even_when_bytes_match(self):
+        before = self.scope.read_bytes()
+        result = self.run_scanner(fixture_mode="scope_refreshed")
+        self.assertEqual(self.scope.read_bytes(), before)
+        self.assertGreater(len(self.calls_made()), 0)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("invalid_installation_scope", result.stderr)
+        self.assertFalse(self.output.exists())
+
     def test_preflight_diagnostic_uses_bounded_output_delivery(self):
         preload = self.root / "backpressured-diagnostic.cjs"
         observed = self.root / "diagnostic-attempted"
@@ -265,6 +278,23 @@ process.stderr.write = (chunk, ...args) => {
         self.assertEqual((result.returncode, result.stdout), (1, ""))
         self.assertEqual(observed.read_text(), "attempted")
         self.assertEqual(self.calls_made(), [])
+        self.assertFalse(self.output.exists())
+
+    def test_publication_io_failure_uses_bounded_diagnostic_delivery(self):
+        preload = self.root / "report-directory-unavailable.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const mkdir = fs.mkdirSync;
+fs.mkdirSync = (path, ...args) => {
+  if (path === DESTINATION) throw new Error('report directory unavailable');
+  return mkdir(path, ...args);
+};
+require('node:module').syncBuiltinESMExports();
+""".replace("DESTINATION", json.dumps(str(self.output))))
+        result = self.run_scanner(preload=preload)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertEqual(result.stderr, "codeql-conflict-scan: report_publication_failed\n")
+        self.assertGreater(len(self.calls_made()), 0)
         self.assertFalse(self.output.exists())
 
     def test_scope_argument_components_are_resolved_by_the_filesystem(self):

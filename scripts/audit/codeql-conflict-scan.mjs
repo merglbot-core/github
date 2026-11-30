@@ -21,6 +21,7 @@
 // Installation canary: --installation-scope <approved.json> --output-dir <isolated-dir>
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync, appendFileSync, mkdtempSync, chmodSync, rmSync, existsSync,
   lstatSync, realpathSync, fstatSync, writeSync, openSync, readSync, closeSync,
   constants, statSync } from 'node:fs';
@@ -95,7 +96,7 @@ function validateOutputIsolation() {
 const LATEST = join(OUT_DIR, 'latest.json');
 const HISTORY = join(OUT_DIR, 'history.jsonl');
 const SCOPE_MAX_BYTES = 65536;
-let scopeIdentity, scopeBytes, isolatedGhConfig = null;
+let scopeIdentity, scopeSnapshot, isolatedGhConfig = null;
 
 function fileIdentity(path) {
   return statSync(path, { bigint: true, throwIfNoEntry: false });
@@ -103,6 +104,10 @@ function fileIdentity(path) {
 
 function sameInode(a, b) {
   return a && b && a.dev === b.dev && a.ino === b.ino;
+}
+
+function sameScopeRevision(a, b) {
+  return sameInode(a, b) && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
 function assertScopeOutsideReports() {
@@ -133,7 +138,7 @@ function scopeStderrAllowed() {
   }
 }
 
-function readScopeBytes() {
+function readScopeSnapshot() {
   const fd = openSync(scopeFile, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const opened = fstatSync(fd, { bigint: true });
@@ -147,12 +152,12 @@ function readScopeBytes() {
       length += count;
     }
     const afterRead = fstatSync(fd, { bigint: true });
-    if (length > SCOPE_MAX_BYTES || BigInt(length) !== opened.size || afterRead.size !== opened.size
-        || afterRead.mtimeNs !== opened.mtimeNs || afterRead.ctimeNs !== opened.ctimeNs
-        || !sameInode(opened, fileIdentity(scopeFile))) {
+    if (length > SCOPE_MAX_BYTES || BigInt(length) !== opened.size
+        || !sameScopeRevision(opened, afterRead) || !sameScopeRevision(afterRead, fileIdentity(scopeFile))) {
       throw new Error('invalid_installation_scope');
     }
-    return bytes.subarray(0, length);
+    const content = bytes.subarray(0, length);
+    return { bytes: content, revision: afterRead, digest: createHash('sha256').update(content).digest('hex') };
   } finally {
     closeSync(fd);
   }
@@ -345,7 +350,7 @@ function collect() {
   let orgs, scopedRepositories;
   if (scopeFile) {
     try {
-      const scope = parseInstallationScope(scopeBytes);
+      const scope = parseInstallationScope(scopeSnapshot.bytes);
       scopedRepositories = installationRepositories(scope);
       orgs = [scope.organization];
     } catch (error) {
@@ -568,12 +573,12 @@ async function deliverOutput(text, diagnostic = '') {
   }
 }
 
-function failPreflight(error) {
+function failScan(error, fallback = 'scan_preflight_failed') {
   process.exitCode = 1;
-  if (scopeStderrAllowed()) {
-    const category = /^[a-z_]+$/.test(error.message) ? error.message : 'scan_preflight_failed';
-    return deliverOutput(null, `codeql-conflict-scan: ${category}\n`);
-  }
+  // When stderr cannot be used safely, even queued progress must not delay exit.
+  if (!scopeStderrAllowed()) process.exit(1);
+  const category = error instanceof Error && /^[a-z_]+$/.test(error.message) ? error.message : fallback;
+  return deliverOutput(null, `codeql-conflict-scan: ${category}\n`);
 }
 
 async function run() {
@@ -583,14 +588,14 @@ async function run() {
       checkScopeStream(1, 'stdout');
       checkScopeStream(2, 'stderr');
       assertScopeOutsideReports();
-      scopeBytes = readScopeBytes();
+      scopeSnapshot = readScopeSnapshot();
       isolatedGhConfig = mkdtempSync(join(tmpdir(), 'merglbot-codeql-gh-'));
       chmodSync(isolatedGhConfig, 0o700);
       process.on('exit', () => rmSync(isolatedGhConfig, { recursive: true, force: true }));
     }
     validateOutputIsolation();
   } catch (error) {
-    return failPreflight(error);
+    return failScan(error);
   }
 
   try {
@@ -609,13 +614,24 @@ async function run() {
   }
   try {
     assertScopeOutsideReports();
-    if (scopeFile && !scopeBytes.equals(readScopeBytes())) throw new Error('invalid_installation_scope');
+    if (scopeSnapshot) {
+      const current = readScopeSnapshot();
+      if (!sameScopeRevision(scopeSnapshot.revision, current.revision) || scopeSnapshot.digest !== current.digest) {
+        throw new Error('invalid_installation_scope');
+      }
+    }
     checkScopeStream(1, 'stdout');
     checkScopeStream(2, 'stderr');
   } catch (error) {
-    return failPreflight(error);
+    return failScan(error);
   }
-  await deliverOutput(publishReport());
+  let summary;
+  try {
+    summary = publishReport();
+  } catch (error) {
+    return failScan(error, 'report_publication_failed');
+  }
+  await deliverOutput(summary);
 }
 
 // With malformed arguments the scope path is not authoritative, so neither stream is safe to write.

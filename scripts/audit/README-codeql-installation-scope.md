@@ -25,9 +25,18 @@ symlink aliases; existing symlinked report files are refused. No token
 value belongs in the scope file or command arguments.
 The scope must be an existing regular file of at most 64 KiB. Keep it separate
 from the scheduled and isolated report files and from both output streams.
-Replacing the scope file or changing its contents during a scan aborts report
-publication. Run the scan again after the change is complete. A malformed
-command line exits with status 1 without writing to either output stream.
+The scanner compares the scope's descriptor identity, file metadata and
+SHA-256 digest before collection and immediately before publication. A
+mismatch aborts publication. Run the scan again once the scope is stable.
+A malformed command line exits with status 1 without writing to either output
+stream.
+
+The current publisher still opens the report destinations by pathname after
+the isolation checks. Use a dedicated output directory whose files and parent
+directories other processes cannot change during the scan. Keep the canary
+on hold until [the successor publication change (#1107)](https://github.com/merglbot-core/github/pull/1107)
+binds both writes to verified descriptors, rejects aliases of the scope and
+scheduled reports, and adds recovery for an interrupted publication.
 
 Before scanning, the tool refuses a missing `GH_TOKEN`, queries the
 installation-only `/installation/repositories` endpoint, and requires its
