@@ -277,6 +277,7 @@ function initialize() {
   checkReportDescriptor(2, 'stderr');
   ruby = findRuby();
   destination = outputDirectory({ create: true });
+  if (outputStat(join(destination.path, LATEST_STAGE))) throw new Error('stale_report_stage');
   if (scopeFile) {
     // Bind a relative TMPDIR to the invocation directory before publication changes cwd.
     isolatedGhConfig = mkdtempSync(join(resolve(tmpdir()), 'merglbot-codeql-gh-'));
@@ -717,15 +718,13 @@ function assertPublicationStreams(stage, history) {
 
 function checkReportDescriptor(fd, name) {
   const stream = fstatSync(fd, { bigint: true });
-  if (stream.isFile()) {
-    if (scopeFile && (sameInode(stream, scopeIdentity) || sameInode(stream, referencedStat(scopeFile)))) {
-      throw new Error(`installation_scope_${name}_alias`);
-    }
-    const directories = isolatedOutput ? [SCHEDULED_DIR, isolatedOutput] : [SCHEDULED_DIR];
-    for (const directory of directories) {
-      if (REPORT_FILES.some(file => sameInode(stream, referencedStat(join(directory, file))))) {
-        throw new Error(`report_${name}_alias`);
-      }
+  if (scopeFile && (sameInode(stream, scopeIdentity) || sameInode(stream, referencedStat(scopeFile)))) {
+    throw new Error(`installation_scope_${name}_alias`);
+  }
+  const directories = isolatedOutput ? [SCHEDULED_DIR, isolatedOutput] : [SCHEDULED_DIR];
+  for (const directory of directories) {
+    if (REPORT_FILES.some(file => sameInode(stream, referencedStat(join(directory, file))))) {
+      throw new Error(`report_${name}_alias`);
     }
   }
   return stream;
@@ -747,6 +746,37 @@ function failureDiagnostic(error) {
   return `codeql-conflict-scan: ${category}\n`;
 }
 
+function openLatestStage(flags) {
+  try {
+    return openSync(LATEST_STAGE, flags, 0o600);
+  } catch (error) {
+    if (error.code === 'EEXIST') throw new Error('stale_report_stage');
+    throw error;
+  }
+}
+
+function appendHistory(fd, offset, row) {
+  if (verifyReportDescriptor(fd, HISTORY).size !== offset) throw new Error('report_history_changed');
+  if (offset > 0n) {
+    const boundary = Buffer.alloc(1);
+    const read = readSync(fd, boundary, 0, 1, offset - 1n);
+    if (read !== 1 || boundary[0] !== 0x0a) throw new Error('invalid_history_tail');
+  }
+
+  writeFileSync(fd, row);
+  fsyncSync(fd);
+  const actual = Buffer.alloc(row.length);
+  let length = 0;
+  while (length < actual.length) {
+    const read = readSync(fd, actual, length, actual.length - length, offset + BigInt(length));
+    if (read === 0) throw new Error('report_history_append_unverified');
+    length += read;
+  }
+  if (!actual.equals(row) || verifyReportDescriptor(fd, HISTORY).size !== offset + BigInt(row.length)) {
+    throw new Error('report_history_append_unverified');
+  }
+}
+
 function publishReport(json) {
   // Relative writes remain bound to this directory even if its name changes.
   process.chdir(destination.path);
@@ -754,16 +784,16 @@ function publishReport(json) {
   assertScopeOutsideReports();
   checkReportDescriptor(1, 'stdout');
   checkReportDescriptor(2, 'stderr');
-  const row = JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept,
+  const row = Buffer.from(JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept,
     active: report.repos_active, conflicts: report.conflicts.map(conflict => conflict.repo),
-    unswept: report.unswept.length }) + '\n';
+    unswept: report.unswept.length }) + '\n');
   const safe = constants.O_NOFOLLOW | constants.O_NONBLOCK;
   const exclusive = constants.O_CREAT | constants.O_EXCL;
-  const stage = openSync(LATEST_STAGE, constants.O_WRONLY | exclusive | safe, 0o600);
+  const stage = openLatestStage(constants.O_WRONLY | exclusive | safe);
   let stageIdentity, renamed = false;
   try {
     stageIdentity = fstatSync(stage, { bigint: true });
-    const flags = constants.O_WRONLY | constants.O_APPEND | safe | (expectedHistory ? 0 : exclusive);
+    const flags = constants.O_RDWR | constants.O_APPEND | safe | (expectedHistory ? 0 : exclusive);
     const history = openSync(HISTORY, flags, 0o600);
     try {
       assertDestination();
@@ -778,6 +808,8 @@ function publishReport(json) {
       assertPublicationStreams(stageIdentity, historyIdentity);
       writeFileSync(stage, json);
       fsyncSync(stage);
+      assertPublicationStreams(stageIdentity, historyIdentity);
+      appendHistory(history, historyIdentity.size, row);
       verifyReportDescriptor(stage, LATEST_STAGE);
       const latest = outputStat(LATEST);
       if (latest ? !sameInode(latest, expectedLatest) : expectedLatest) {
@@ -786,10 +818,6 @@ function publishReport(json) {
       renameSync(LATEST_STAGE, LATEST);
       renamed = true;
       syncOutputParent('.', destination.stat, true);
-      verifyReportDescriptor(history, HISTORY);
-      assertPublicationStreams(stageIdentity, historyIdentity);
-      writeFileSync(history, row);
-      fsyncSync(history);
     } finally {
       closeSync(history);
     }

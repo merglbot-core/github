@@ -252,6 +252,30 @@ else:
         self.assertEqual(self.calls_made(), [])
         self.assertEqual((out / "latest.json").read_text(), "previous")
 
+    def test_stale_stage_is_reported_before_api_reads_and_preserved(self):
+        self.output.mkdir()
+        stage = self.output / ".report-latest.pending"
+        stage.write_bytes(b"previous incomplete stage")
+        refused = self.run_scanner()
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("stale_report_stage", refused.stderr)
+        self.assertEqual(stage.read_bytes(), b"previous incomplete stage")
+        self.assertEqual(self.calls_made(), [])
+
+    def test_report_fifo_on_stderr_receives_no_diagnostic(self):
+        self.output.mkdir()
+        history = self.output / "history.jsonl"
+        os.mkfifo(history, 0o600)
+        reader = os.open(history, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        writer = os.open(history, os.O_WRONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, writer)
+        refused = self.run_scanner(stderr=writer)
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertEqual(select.select([reader], [], [], 0)[0], [])
+        self.assertEqual(self.calls_made(), [])
+        self.assertFalse((self.output / "latest.json").exists())
+
     def test_scheduled_latest_symlink_refused_before_reads(self):
         out = self.root / ".merglbot/codeql-conflict"
         out.mkdir(parents=True)
@@ -370,7 +394,7 @@ require('node:module').syncBuiltinESMExports();
         result = self.run_scanner(preload=preload)
         self.assertEqual(result.returncode, 0, result.stderr)
         target = self.output.resolve()
-        synced_paths = [*target.parents, target / "latest.json", target, target / "history.jsonl"]
+        synced_paths = [*target.parents, target / "latest.json", target / "history.jsonl", target]
         self.assertEqual(trace.read_text().splitlines(),
                          [f"{path.stat().st_dev}:{path.stat().st_ino}" for path in synced_paths])
 
@@ -727,6 +751,43 @@ require('node:module').syncBuiltinESMExports();
                 self.assertEqual(history.read_bytes(), b"existing history")
                 self.assertEqual(other.read_bytes(), b"unrelated data")
                 self.assertFalse((self.output / ".report-latest.pending").exists())
+
+    def test_partial_history_append_preserves_latest_and_refuses_a_torn_tail(self):
+        initial = self.run_scanner()
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        latest = self.output / "latest.json"
+        history = self.output / "history.jsonl"
+        committed = latest.read_bytes()
+        before = history.read_bytes()
+        preload = self.root / "partial-history.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const open = fs.openSync;
+const write = fs.writeFileSync;
+let history;
+fs.openSync = (path, ...args) => {
+  const fd = open(path, ...args);
+  if (path === 'history.jsonl') history = fd;
+  return fd;
+};
+fs.writeFileSync = (fd, data, ...args) => write(fd, fd === history ? data.subarray(0, 8) : data, ...args);
+require('node:module').syncBuiltinESMExports();
+""")
+        partial = self.run_scanner(preload=preload)
+        self.assertEqual((partial.returncode, partial.stdout), (1, ""))
+        self.assertIn("report_history_append_unverified", partial.stderr)
+        self.assertEqual(latest.read_bytes(), committed)
+        torn = history.read_bytes()
+        self.assertEqual(torn[:len(before)], before)
+        self.assertEqual(len(torn) - len(before), 8)
+        self.assertTrue(torn[len(before):].startswith(b'{"at":"'))
+        self.assertFalse((self.output / ".report-latest.pending").exists())
+        refused = self.run_scanner()
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("invalid_history_tail", refused.stderr)
+        self.assertEqual(history.read_bytes(), torn)
+        self.assertEqual(latest.read_bytes(), committed)
+        self.assertFalse((self.output / ".report-latest.pending").exists())
 
     def test_output_argument_with_parent_component_is_refused_before_normalization(self):
         target = self.root / "target"
