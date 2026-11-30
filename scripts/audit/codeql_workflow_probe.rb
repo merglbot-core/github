@@ -157,27 +157,12 @@ module ReportPublication
   def assert_isolated(isolation, files: REPORT_FILES, opened: [])
     return unless isolation
 
-    scope_path, scope_identity, scheduled = isolation
-    scope = referenced_stat(scope_path)
-    raise 'invalid_installation_scope' unless scope&.file? && inode(scope) == scope_identity
-    raise 'output_must_be_isolated' if inode(File.stat('.')) == inode(referenced_stat(scheduled))
-
-    assert_files_disjoint(scope_identity, scheduled, files, opened)
-  end
-
-  def referenced_stat(path)
-    File.stat(path)
-  rescue Errno::ENOENT
-    nil
-  end
-
-  def assert_files_disjoint(scope_identity, scheduled, files, opened)
+    # The scanner validates paths and passes the identity of its approved input.
+    # Check the actual files at the write boundary, including open descriptors.
+    scope_identity, scheduled = isolation
     scheduled_identities = REPORT_FILES.map do |name|
       begin
-        stat = File.lstat(File.join(scheduled, name))
-        raise 'output_must_be_isolated' if stat.symlink?
-
-        inode(stat)
+        inode(File.stat(File.join(scheduled, name)))
       rescue Errno::ENOENT
         nil
       end
@@ -189,36 +174,29 @@ module ReportPublication
     raise 'output_must_be_isolated' unless (local_identities & scheduled_identities).empty?
   end
 
-  def assert_directory(path, expected, include_files: true)
-    [File.lstat('.'), File.lstat(path)].each do |stat|
-      unless stat.directory? && inode(stat) == expected && stat.uid == Process.euid && (stat.mode & 0o022).zero?
-        raise 'report_directory_changed'
-      end
-    end
-    paths = [path]
-    ancestor = File.dirname(path)
-    loop do
-      stat = File.lstat(ancestor)
-      unless stat.directory? && [0, Process.euid].include?(stat.uid) &&
-             ((stat.mode & 0o022).zero? || (stat.mode & 0o1000).positive?)
-        raise 'unsafe_report_ancestor'
-      end
-      paths << ancestor
-      parent = File.dirname(ancestor)
-      break if parent == ancestor
+  def assert_destination(path, expected)
+    directory = File.lstat(path)
+    return if directory.directory? && inode(directory) == expected && inode(File.stat('.')) == expected
 
-      ancestor = parent
-    end
-    if include_files
-      REPORT_FILES.each do |file|
-        paths << File.join(path, file) if checked_stat(file)
-      end
-    end
-    assert_safe_acl(paths)
+    raise 'report_directory_changed'
+  end
+
+  def assert_report_files_acl
+    assert_safe_acl(REPORT_FILES.select { |file| checked_stat(file) })
   end
 
   def sync_directory
     File.open('.', File::RDONLY, &:fsync)
+  end
+
+  def rename_durably(source, destination)
+    File.rename(source, destination)
+    sync_directory
+  end
+
+  def remove_journal
+    File.unlink(JOURNAL)
+    sync_directory
   end
 
   def bounded(bytes)
@@ -260,10 +238,11 @@ module ReportPublication
 
     row_end = tail.bytesize - 1
     separator = row_end.positive? ? tail.rindex("\n", row_end - 1) : nil
-    raise 'invalid_history_tail' if start.positive? && separator.nil?
+    row_start = (separator || -1) + 1
+    raise 'invalid_history_tail' if row_end - row_start + 1 >= MAX_BYTES
 
-    row = JSON.parse(bounded(tail.byteslice((separator || -1) + 1..row_end)))
-    raise 'invalid_history_tail' unless row.is_a?(Hash) && row['at'].is_a?(String) && !row['at'].empty?
+    row = JSON.parse(tail.byteslice(row_start..row_end))
+    raise 'invalid_history_tail' unless row.is_a?(Hash)
 
     row
   rescue JSON::ParserError
@@ -313,9 +292,7 @@ module ReportPublication
     tail = verify_tail(history, end_offset)
     latest_stat = checked_stat(LATEST)
     latest = latest_stat && JSON.parse(read_report_file(LATEST, latest_stat))
-    raise 'report_history_mismatch' if latest_stat && !latest.is_a?(Hash)
-
-    expected = latest && report_history_row(latest)
+    expected = latest_stat && report_history_row(latest)
     raise 'report_history_mismatch' unless tail == expected
     if latest && (require_offset || latest.key?(HISTORY_END_OFFSET))
       raise 'report_history_mismatch' unless latest[HISTORY_END_OFFSET] == end_offset.to_s
@@ -341,18 +318,14 @@ module ReportPublication
     digest.hexdigest
   end
 
-  def verify_staged_report(record, end_offset, row, require_offset:)
+  def verify_staged_report(record, end_offset, row)
     staged_stat = checked_stat(LATEST_STAGE)
     unless staged_stat && inode(staged_stat) == record.fetch('new_latest')
       raise 'report_transaction_unverified'
     end
 
     staged = JSON.parse(read_report_file(LATEST_STAGE, staged_stat))
-    raise 'report_transaction_unverified' unless staged.is_a?(Hash)
-
-    offset_valid = staged[HISTORY_END_OFFSET] == end_offset.to_s ||
-                   (!require_offset && !staged.key?(HISTORY_END_OFFSET))
-    unless offset_valid &&
+    unless staged.is_a?(Hash) && staged[HISTORY_END_OFFSET] == end_offset.to_s &&
            (JSON.generate(report_history_row(staged)) + "\n").b == row
       raise 'report_transaction_unverified'
     end
@@ -370,37 +343,30 @@ module ReportPublication
     journal_stat = checked_stat(JOURNAL)
     return unless journal_stat
 
-    assert_recovery_binding(history, journal_stat)
     record = JSON.parse(read_report_file(JOURNAL, journal_stat))
-    version = record.fetch('version')
     offset = record.fetch('offset')
-    row = record.fetch('row').b
-    raise 'invalid_report_journal' unless version.is_a?(Integer) && [1, 2].include?(version) &&
-                                          offset.is_a?(Integer) && offset >= 0 &&
-                                          row.end_with?("\n") && inode(history.stat) == record.fetch('history')
+    row = record.fetch('row')
+    unless record.fetch('version').eql?(2) && offset.is_a?(Integer) && offset >= 0 &&
+           row.is_a?(String) && row.end_with?("\n") && inode(history.stat) == record.fetch('history')
+      raise 'invalid_report_journal'
+    end
+    row = row.b
 
     size = history.size
     raise 'report_history_changed' unless size.between?(offset, offset + row.bytesize)
 
-    if version == 2
-      prefix = record.fetch('prefix_sha256')
-      raise 'report_history_changed' unless prefix == history_prefix_sha256(history, offset)
-    end
+    raise 'report_history_changed' unless record.fetch('prefix_sha256') == history_prefix_sha256(history, offset)
 
     latest = inode(checked_stat(LATEST))
     history.seek(offset)
     appended = history.read(size - offset)
     if latest == record.fetch('old_latest')
-      # A legacy latest without an offset can corroborate an intact history
-      # tail. Truncation always requires a recorded boundary.
-      require_offset = version == 2 || size > offset
-      verify_alignment(history, offset, require_offset: require_offset)
+      verify_alignment(history, offset, require_offset: true)
       # A missing stage may be discarded when the committed history is intact
       # and no bytes need to be removed.
       if size > offset || checked_stat(LATEST_STAGE)
-        verify_staged_report(record, offset + row.bytesize, row, require_offset: require_offset)
+        verify_staged_report(record, offset + row.bytesize, row)
       end
-      raise 'report_history_changed' if version == 1 && !row.start_with?(appended)
 
       if size > offset
         assert_recovery_binding(history, journal_stat)
@@ -412,11 +378,10 @@ module ReportPublication
     history.flush
     # A prior recovery may have truncated successfully but failed its fsync.
     history.fsync
-    verify_alignment(history, require_offset: version == 2)
+    verify_alignment(history, require_offset: true)
     sync_directory
     assert_recovery_binding(history, journal_stat)
-    File.unlink(JOURNAL)
-    sync_directory
+    remove_journal
   end
 
   def publish_transaction(history, report, row, path, expected, isolation)
@@ -439,15 +404,13 @@ module ReportPublication
       # A crash here leaves the same report and unchanged history on either side of the rename.
       baseline[HISTORY_END_OFFSET] = offset.to_s
       adopted = durable_stage(LATEST_STAGE, JSON.pretty_generate(baseline) + "\n")
-      assert_directory(path, expected)
-      assert_isolated(isolation, opened: [history])
+      assert_destination(path, expected)
       unless inode(checked_stat(HISTORY)) == inode(history.stat) && inode(checked_stat(LATEST)) == old_latest &&
              inode(checked_stat(LATEST_STAGE)) == adopted
         raise 'report_files_changed'
       end
 
-      File.rename(LATEST_STAGE, LATEST)
-      sync_directory
+      rename_durably(LATEST_STAGE, LATEST)
       old_latest = adopted
     end
     end_offset = offset + row.bytesize
@@ -459,28 +422,24 @@ module ReportPublication
     durable_stage(JOURNAL_STAGE, JSON.generate(record))
     assert_isolated(isolation, opened: [history])
     sync_directory
-    File.rename(JOURNAL_STAGE, JOURNAL)
-    sync_directory
+    rename_durably(JOURNAL_STAGE, JOURNAL)
     begin
       raise 'report_write_incomplete' unless history.write(row) == row.bytesize
-      history.flush
       history.fsync
       raise 'report_history_changed' unless history.size == end_offset
-      assert_directory(path, expected)
+      assert_destination(path, expected)
       assert_isolated(isolation, opened: [history])
       unless inode(checked_stat(HISTORY)) == record[:history] && inode(checked_stat(LATEST)) == old_latest &&
              inode(checked_stat(LATEST_STAGE)) == new_latest
         raise 'report_files_changed'
       end
 
-      File.rename(LATEST_STAGE, LATEST)
-      sync_directory
+      rename_durably(LATEST_STAGE, LATEST)
     rescue StandardError
       recover(history)
       raise
     end
-    File.unlink(JOURNAL)
-    sync_directory
+    remove_journal
     end_offset
   end
 
@@ -489,8 +448,7 @@ module ReportPublication
     raise 'future_report_timestamp' if scan_started_at(report.fetch('at')) > Time.now
 
     # Transaction filenames can disappear while another publisher owns the lock.
-    assert_directory(path, expected, include_files: false)
-    assert_isolated(isolation, files: [LOCK])
+    assert_destination(path, expected)
     checked_stat(LOCK)
     File.open(LOCK, File::RDWR | File::CREAT | OPEN_SAFE, 0o600) do |lock|
       raise 'report_lock_changed' unless inode(lock.stat) == inode(checked_stat(LOCK))
@@ -503,8 +461,9 @@ module ReportPublication
 
         sleep(0.025)
       end
-      assert_directory(path, expected)
+      assert_destination(path, expected)
       raise 'report_lock_changed' unless inode(lock.stat) == inode(checked_stat(LOCK))
+      assert_report_files_acl
       assert_isolated(isolation, opened: [lock])
       raise 'future_report_timestamp' if scan_started_at(report.fetch('at')) > Time.now
 
@@ -527,10 +486,10 @@ begin
   elsif mode == 'publish'
     body = ReportPublication.bounded($stdin.read(ReportPublication::MAX_BYTES + 1) || '')
 
-    raise 'invalid_report_arguments' unless [3, 7].include?(ARGV.length)
+    raise 'invalid_report_arguments' unless [3, 6].include?(ARGV.length)
 
-    path, device, ino, scope_path, scope_device, scope_ino, scheduled = ARGV
-    isolation = [scope_path, [Integer(scope_device), Integer(scope_ino)], scheduled] if scope_path
+    path, device, ino, scope_device, scope_ino, scheduled = ARGV
+    isolation = [[Integer(scope_device), Integer(scope_ino)], scheduled] if scheduled
     puts ReportPublication.publish(JSON.parse(body), path, [Integer(device), Integer(ino)], isolation: isolation)
   else
     body = $stdin.read(1_000_001)

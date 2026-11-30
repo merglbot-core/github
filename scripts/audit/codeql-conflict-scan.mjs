@@ -285,15 +285,10 @@ function assertScopeOutsideReports() {
   if (!scopeIdentity?.isFile() || !sameInode(scopeIdentity, referencedStat(scopeFile))) {
     throw new Error('invalid_installation_scope');
   }
-  const scopePath = realpathSync.native(scopeFile);
+  // stat resolves components through the filesystem and compares real identities,
+  // including aliases on case-insensitive filesystems.
   for (const directory of [SCHEDULED_DIR, isolatedOutput]) {
-    const resolvedDirectory = scheduledReference(localPath(directory));
-    if (REPORT_FILES.some(file => {
-      const path = join(directory, file);
-      // Identity also covers case aliases on case-insensitive filesystems.
-      return scopePath === join(resolvedDirectory, file)
-        || sameInode(scopeIdentity, referencedStat(path));
-    })) {
+    if (REPORT_FILES.some(file => sameInode(scopeIdentity, referencedStat(join(directory, file))))) {
       throw new Error('installation_scope_report_alias');
     }
   }
@@ -736,7 +731,7 @@ function publishReport(json) {
   checkReportDescriptor(2, 'stderr');
   let offset;
   const scope = scopeFile
-    ? [scopeFile, String(scopeIdentity.dev), String(scopeIdentity.ino), localPath(SCHEDULED_DIR)] : [];
+    ? [String(scopeIdentity.dev), String(scopeIdentity.ino), localPath(SCHEDULED_DIR)] : [];
   try {
     offset = execFileSync(ruby, [probeScript, 'publish', destination.path,
       String(destination.stat.dev), String(destination.stat.ino), ...scope], {

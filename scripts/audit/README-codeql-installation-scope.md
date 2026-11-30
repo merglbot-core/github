@@ -64,6 +64,8 @@ directory and arrange an operator-led recovery from a verified, matching
 pair together and verify the tail and recorded offset before resuming.
 If recovery reports `report_transaction_unverified`, preserve the journal and
 report files for operator inspection before restarting publication.
+Automatic recovery accepts version 2 journals only. If an earlier journal is
+present, leave it intact and verify a matching report pair before resuming.
 
 For this first canary, an ambiguous `403`/`404` from the CodeQL default-setup
 endpoint, or a `404` for the workflow directory, is unswept and nonzero. Those

@@ -334,6 +334,28 @@ else:
         following = self.publish_fixture(out, "following")
         self.assertEqual(following.returncode, 0, following.stderr)
 
+    def test_clock_regression_while_taking_lock_refuses_future_scan(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        preload = self.root / "clock-regression.rb"
+        preload.write_text("""
+File.prepend(Module.new do
+  def flock(flags)
+    super.tap { |locked| $clock_regressed = true if locked && path == '.report.lock' }
+  end
+end)
+Time.singleton_class.prepend(Module.new do
+  def now
+    instant = super
+    $clock_regressed ? instant - 7200 : instant
+  end
+end)
+""")
+        refused = self.publish_fixture(out, "first", preload)
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("future_report_timestamp", refused.stderr)
+        self.assertEqual([path.name for path in out.iterdir()], [".report.lock"])
+
     def test_committed_future_timestamp_has_distinct_diagnostic_without_rewriting_files(self):
         out = self.root / "publisher"
         out.mkdir()
@@ -796,6 +818,274 @@ end)
         self.assertIn("report_history_mismatch", refused.stderr)
         self.assertEqual([path.read_bytes() for path in files], before)
 
+    def test_recovery_preserves_unverified_transactions(self):
+        for case, committed, diagnostic in (
+            ("extra_rows", False, "report_history_changed"),
+            ("offset_before_zero", False, "invalid_report_journal"),
+            ("wrong_history", False, "invalid_report_journal"),
+            ("unterminated_row", False, "invalid_report_journal"),
+            ("different_stage", False, "report_transaction_unverified"),
+            ("wrong_stage_offset", False, "report_transaction_unverified"),
+            ("different_latest", True, "report_transaction_unverified"),
+            ("different_append", True, "report_transaction_unverified"),
+        ):
+            with self.subTest(case=case):
+                out = self.root / case
+                out.mkdir()
+                initial = self.publish_fixture(out, "first")
+                self.assertEqual(initial.returncode, 0, initial.stderr)
+                preload = self.root / f"stop-{case}.rb"
+                preload.write_text(f"""
+File.singleton_class.prepend(Module.new do
+  def rename(before, after)
+    return super unless after == 'latest.json'
+
+    super if {str(committed).lower()}
+    Process.kill('KILL', Process.pid)
+  end
+end)
+""")
+                interrupted = self.publish_fixture(out, "interrupted", preload)
+                self.assertEqual(interrupted.returncode, -9, interrupted.stderr)
+                latest, history, journal, stage = (out / name for name in (
+                    "latest.json", "history.jsonl", ".report-journal", ".report-latest.pending"))
+                record = json.loads(journal.read_bytes())
+                if case == "extra_rows":
+                    with history.open("ab") as stream:
+                        stream.write(record["row"].encode())
+                elif case == "offset_before_zero":
+                    record["offset"] = -1
+                elif case == "wrong_history":
+                    record["history"][1] += 1
+                elif case == "unterminated_row":
+                    record["row"] = record["row"].removesuffix("\n") + " "
+                elif case == "different_stage":
+                    # A replacement can contain the same report but has the wrong identity.
+                    replacement = out / "stage-replacement"
+                    replacement.write_bytes(stage.read_bytes())
+                    replacement.replace(stage)
+                elif case == "wrong_stage_offset":
+                    report = json.loads(stage.read_bytes())
+                    report["history_end_offset"] = "0"
+                    stage.write_text(json.dumps(report))
+                elif case == "different_latest":
+                    replacement = out / "latest-replacement"
+                    replacement.write_bytes(latest.read_bytes())
+                    replacement.replace(latest)
+                elif case == "different_append":
+                    # The committed tail still parses to the same object at the same offset.
+                    data = history.read_bytes()
+                    offset = record["offset"]
+                    reordered = dict(reversed(tuple(json.loads(record["row"]).items())))
+                    history.write_bytes(data[:offset] + json.dumps(reordered, separators=(",", ":")).encode() + b"\n")
+                    rewritten = history.read_bytes()[offset:]
+                    self.assertEqual(len(rewritten), len(record["row"].encode()))
+                    self.assertEqual(json.loads(rewritten), json.loads(record["row"]))
+                journal.write_text(json.dumps(record))
+                files = tuple(path for path in (latest, history, journal, stage) if path.exists())
+                before = [path.read_bytes() for path in files]
+
+                refused = self.publish_fixture(out, "retried")
+                self.assertEqual(refused.returncode, 1, refused.stderr)
+                self.assertIn(diagnostic, refused.stderr)
+                self.assertEqual([path.read_bytes() for path in files], before)
+
+    def test_rollback_rechecks_file_bindings_before_truncate_and_journal_removal(self):
+        for phase in ("truncate", "unlink"):
+            with self.subTest(phase=phase):
+                out = self.root / phase
+                out.mkdir()
+                initial = self.publish_fixture(out, "first")
+                self.assertEqual(initial.returncode, 0, initial.stderr)
+                crash = self.root / "stop-before-latest.rb"
+                crash.write_text("""
+File.singleton_class.prepend(Module.new do
+  def rename(before, after)
+    Process.kill('KILL', Process.pid) if after == 'latest.json'
+    super
+  end
+end)
+""")
+                interrupted = self.publish_fixture(out, "interrupted", crash)
+                self.assertEqual(interrupted.returncode, -9, interrupted.stderr)
+                latest = out / "latest.json"
+                history = out / "history.jsonl"
+                journal = out / ".report-journal"
+                original_latest = latest.read_bytes()
+                original_history = history.read_bytes()
+                swap = self.root / f"swap-{phase}.rb"
+                swap.write_text("""
+File.prepend(Module.new do
+  def read(*args)
+    super.tap do
+      if PHASE == 'truncate' && path == '.report-latest.pending'
+        File.rename('history.jsonl', 'detached-history')
+        File.write('history.jsonl', 'replacement')
+      end
+    end
+  end
+
+  def fsync
+    super.tap do
+      if PHASE == 'unlink' && path == '.'
+        File.rename('.report-journal', 'detached-journal')
+        File.write('.report-journal', 'replacement')
+      end
+    end
+  end
+end)
+""".replace("PHASE", json.dumps(phase)))
+                refused = self.publish_fixture(out, "retried", swap)
+                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                self.assertIn("report_transaction_unverified", refused.stderr)
+                self.assertEqual(latest.read_bytes(), original_latest)
+                if phase == "truncate":
+                    self.assertEqual(history.read_text(), "replacement")
+                    self.assertEqual((out / "detached-history").read_bytes(), original_history)
+                    self.assertTrue(journal.exists())
+                else:
+                    self.assertEqual(journal.read_text(), "replacement")
+                    self.assertTrue((out / "detached-journal").exists())
+
+    def test_duplicate_history_tail_cannot_bypass_committed_offset(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        initial = self.publish_fixture(out, "first")
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        latest = out / "latest.json"
+        history = out / "history.jsonl"
+        original_latest = latest.read_bytes()
+        row = history.read_bytes()
+        history.write_bytes(row + row)
+        refused = self.publish_fixture(out, "second")
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("report_history_mismatch", refused.stderr)
+        self.assertEqual(latest.read_bytes(), original_latest)
+        self.assertEqual(history.read_bytes(), row + row)
+        self.assertFalse((out / ".report-journal").exists())
+
+    def test_bounded_history_read_refuses_a_clipped_row(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        initial = self.publish_fixture(out, "first")
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        latest = out / "latest.json"
+        history = out / "history.jsonl"
+        maximum = 512
+        padded = b" " * maximum + history.read_bytes()
+        history.write_bytes(padded)
+        report = json.loads(latest.read_bytes())
+        report["history_end_offset"] = str(len(padded))
+        latest.write_text(json.dumps(report))
+        before = latest.read_bytes()
+        preload = self.root / "bounded-history.rb"
+        preload.write_text(f"""
+TracePoint.new(:end) do |trace|
+  next unless trace.self.name == 'ReportPublication'
+
+  trace.self.send(:remove_const, :MAX_BYTES)
+  trace.self.const_set(:MAX_BYTES, {maximum})
+  trace.disable
+end.enable
+""")
+        refused = self.publish_fixture(out, "second", preload)
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("invalid_history_tail", refused.stderr)
+        self.assertEqual(latest.read_bytes(), before)
+        self.assertEqual(history.read_bytes(), padded)
+
+    def test_publication_refuses_changed_handles_and_size(self):
+        for case, diagnostic, hook in (
+            ("open-lock", "report_lock_changed", """
+File.singleton_class.prepend(Module.new do
+  def open(path, *args, &block)
+    super do |file|
+      if path == '.report.lock'
+        File.rename(path, 'detached-lock')
+        File.write(path, '')
+      end
+      block.call(file)
+    end
+  end
+end)
+File.prepend(Module.new do
+  def flock(flags)
+    File.write('detached-lock-used', '') if path == '.report.lock'
+    super
+  end
+end)
+"""),
+            ("locked", "report_lock_changed", """
+File.prepend(Module.new do
+  def flock(flags)
+    super.tap do |locked|
+      if locked && path == '.report.lock'
+        File.rename(path, 'detached-lock')
+        File.write(path, '')
+      end
+    end
+  end
+end)
+"""),
+            ("history", "report_history_changed", """
+File.singleton_class.prepend(Module.new do
+  def open(path, *args, &block)
+    super do |file|
+      if path == 'history.jsonl' && args.first & File::APPEND != 0
+        File.rename(path, 'detached-history')
+        File.write(path, '')
+      end
+      block.call(file)
+    end
+  end
+end)
+"""),
+            ("size", "report_history_changed", """
+File.prepend(Module.new do
+  def write(bytes)
+    return super unless path == 'history.jsonl'
+    super(bytes + "\\n")
+    bytes.bytesize
+  end
+end)
+"""),
+        ):
+            with self.subTest(case=case):
+                out = self.root / case
+                out.mkdir()
+                first = self.publish_fixture(out, "first")
+                self.assertEqual(first.returncode, 0, first.stderr)
+                latest = out / "latest.json"
+                before_latest = latest.read_bytes()
+                preload = self.root / f"{case}.rb"
+                preload.write_text(hook)
+                refused = self.publish_fixture(out, "second", preload)
+                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                self.assertIn(diagnostic, refused.stderr)
+                self.assertEqual(latest.read_bytes(), before_latest)
+                self.assertEqual((out / ".report-journal").exists(), case == "size")
+                if case == "open-lock":
+                    self.assertFalse((out / "detached-lock-used").exists())
+
+    def test_publisher_refuses_unsafe_transaction_file_mode_and_links(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        path = out / ".report-journal.pending"
+        path.write_text("retain")
+        path.chmod(0o666)
+        writable = self.publish_fixture(out, "first")
+        self.assertEqual(writable.returncode, 1, writable.stderr)
+        self.assertIn("unsafe_report_file", writable.stderr)
+        self.assertEqual(path.read_text(), "retain")
+        path.chmod(0o600)
+        alias = self.root / "alias"
+        os.link(path, alias)
+        linked = self.publish_fixture(out, "second")
+        self.assertEqual(linked.returncode, 1, linked.stderr)
+        self.assertIn("unsafe_report_file", linked.stderr)
+        self.assertEqual(path.read_text(), "retain")
+        self.assertEqual(alias.read_text(), "retain")
+
     def test_failed_rollback_leaves_recoverable_journal(self):
         out = self.root / "publisher"
         out.mkdir()
@@ -925,8 +1215,20 @@ end)
         previous = history.read_bytes()
         preload = self.root / "interrupt-after-journal.rb"
         preload.write_text("""
+File.prepend(Module.new do
+  def fsync
+    super.tap do
+      if path == '.' && File.file?('latest.json') && !File.exist?('.report-journal.pending')
+        offset_synced = JSON.parse(File.read('latest.json')).key?('history_end_offset')
+        File.write('legacy-synced', '') if offset_synced
+      end
+    end
+  end
+end)
 File.singleton_class.prepend(Module.new do
   def rename(before, after)
+    raise 'fixture_legacy_not_synced' if after == '.report-journal' && !File.file?('legacy-synced')
+
     super
     Process.kill('KILL', Process.pid) if after == '.report-journal'
   end
@@ -943,7 +1245,36 @@ end)
                          [self.report_time("legacy"), self.report_time("retried")])
         self.assertEqual(json.loads(latest.read_bytes())["history_end_offset"], str(history.stat().st_size))
 
-    def test_legacy_version_one_recovery_without_boundary_only_recovers_intact_history(self):
+    def test_legacy_adoption_requires_the_staged_identity(self):
+        out = self.root / "legacy-report"
+        out.mkdir()
+        self.assertEqual(self.publish_fixture(out, "legacy").returncode, 0)
+        latest = out / "latest.json"
+        history = out / "history.jsonl"
+        legacy = json.loads(latest.read_bytes())
+        legacy.pop("history_end_offset")
+        latest.write_text(json.dumps(legacy))
+        before = latest.read_bytes(), history.read_bytes()
+        preload = self.root / "replace-adoption-stage.rb"
+        preload.write_text("""
+File.prepend(Module.new do
+  def fsync
+    super.tap do
+      if path == '.report-latest.pending'
+        File.rename(path, 'detached-stage')
+        File.write(path, 'replacement')
+      end
+    end
+  end
+end)
+""")
+        refused = self.publish_fixture(out, "second", preload)
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("report_files_changed", refused.stderr)
+        self.assertEqual((latest.read_bytes(), history.read_bytes()), before)
+        self.assertFalse((out / ".report-journal").exists())
+
+    def test_recovery_accepts_only_version_two_integer_journals(self):
         preload = self.root / "stop-after-journal.rb"
         preload.write_text("""
 File.singleton_class.prepend(Module.new do
@@ -953,48 +1284,25 @@ File.singleton_class.prepend(Module.new do
   end
 end)
 """)
-        for case, version, append_started in (
-            ("intact", 1, False),
-            ("partial", 1, True),
-            ("fractional_type", 1.0, False),
-            ("unknown_version", 3, False),
-        ):
-            with self.subTest(case=case):
-                out = self.root / case
+        for version in (1, 2.0, 3):
+            with self.subTest(version=version):
+                out = self.root / str(version)
                 out.mkdir()
                 latest, history, journal = (out / name for name in (
                     "latest.json", "history.jsonl", ".report-journal"))
                 self.assertEqual(self.publish_fixture(out, "legacy").returncode, 0)
                 interrupted = self.publish_fixture(out, "interrupted", preload)
                 self.assertEqual(interrupted.returncode, -9, interrupted.stderr)
-                legacy = json.loads(latest.read_bytes())
-                legacy.pop("history_end_offset")
-                latest.write_text(json.dumps(legacy))
-                stage = out / ".report-latest.pending"
-                staged = json.loads(stage.read_bytes())
-                staged.pop("history_end_offset")
-                stage.write_text(json.dumps(staged))
                 record = json.loads(journal.read_bytes())
                 record["version"] = version
-                record.pop("prefix_sha256")
                 journal.write_text(json.dumps(record))
-                if append_started:
-                    with history.open("a") as file:
-                        file.write(record["row"][:1])
-                before = history.read_bytes()
+                files = (latest, history, journal, out / ".report-latest.pending")
+                before = [path.read_bytes() for path in files]
 
                 retried = self.publish_fixture(out, "retried")
-                if append_started or case in ("fractional_type", "unknown_version"):
-                    self.assertEqual(retried.returncode, 1, retried.stderr)
-                    self.assertEqual(history.read_bytes(), before)
-                    self.assertTrue(journal.exists())
-                    if not append_started:
-                        self.assertIn("invalid_report_journal", retried.stderr)
-                else:
-                    self.assertEqual(retried.returncode, 0, retried.stderr)
-                    self.assertTrue(history.read_bytes().startswith(before))
-                    self.assertEqual(json.loads(latest.read_bytes())["at"], self.report_time("retried"))
-                    self.assertFalse(journal.exists())
+                self.assertEqual(retried.returncode, 1, retried.stderr)
+                self.assertIn("invalid_report_journal", retried.stderr)
+                self.assertEqual([path.read_bytes() for path in files], before)
 
     def test_recovery_can_discard_missing_stage_before_append(self):
         out = self.root / "publisher"
@@ -1027,32 +1335,68 @@ end)
                          [self.report_time("committed"), self.report_time("retried")])
         self.assertEqual(json.loads(latest.read_bytes())["at"], self.report_time("retried"))
 
-    def test_stage_is_synced_before_journal_becomes_visible(self):
+    def test_publication_durability_order(self):
         out = self.root / "publisher"
         out.mkdir()
         preload = self.root / "directory-sync-order.rb"
         preload.write_text("""
+$publication_events = []
+at_exit { File.write('events.json', JSON.generate($publication_events)) }
 File.prepend(Module.new do
+  def write(bytes)
+    $publication_events << ["write", path, sync] if path == 'history.jsonl'
+    super
+  end
+
   def fsync
-    result = super
-    if path == '.' && File.file?('.report-latest.pending') && File.file?('.report-journal.pending')
-      File.write('stage-synced', '')
-    end
-    result
+    super.tap { $publication_events << ["sync", path] }
   end
 end)
 File.singleton_class.prepend(Module.new do
   def rename(before, after)
-    if after == '.report-journal' && !File.file?('stage-synced')
-      raise 'fixture_stage_not_synced'
-    end
-    super
+    super.tap { $publication_events << ["rename", before, after] }
+  end
+
+  def unlink(path)
+    super.tap { $publication_events << ["unlink", path] }
   end
 end)
 """)
         result = self.publish_fixture(out, "committed", preload)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((out / "stage-synced").is_file())
+        self.assertEqual(json.loads((out / "events.json").read_bytes()), [
+            ["sync", ".report-latest.pending"],
+            ["sync", ".report-journal.pending"],
+            ["sync", "."],
+            ["rename", ".report-journal.pending", ".report-journal"],
+            ["sync", "."],
+            ["write", "history.jsonl", True],
+            ["sync", "history.jsonl"],
+            ["rename", ".report-latest.pending", "latest.json"],
+            ["sync", "."],
+            ["unlink", ".report-journal"],
+            ["sync", "."],
+        ])
+
+        crash = self.root / "interrupt-before-latest.rb"
+        crash.write_text("""
+File.singleton_class.prepend(Module.new do
+  def rename(before, after)
+    Process.kill('KILL', Process.pid) if after == 'latest.json'
+    super
+  end
+end)
+""")
+        interrupted = self.publish_fixture(out, "interrupted", crash)
+        self.assertEqual(interrupted.returncode, -9, interrupted.stderr)
+        retried = self.publish_fixture(out, "retried", preload)
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.assertEqual(json.loads((out / "events.json").read_bytes())[:4], [
+            ["sync", "history.jsonl"],
+            ["sync", "."],
+            ["unlink", ".report-journal"],
+            ["sync", "."],
+        ])
 
     def test_unverified_stage_at_commit_preserves_previous_report_pair(self):
         out = self.root / "publisher"
@@ -1073,7 +1417,7 @@ File.singleton_class.prepend(Module.new do
   def lstat(path)
     if path == '.report-latest.pending' && $appended_history_synced
       $staged_checks = ($staged_checks || 0) + 1
-      raise Errno::ENOENT if $staged_checks == 2
+      raise Errno::ENOENT if $staged_checks == 1
     end
     super
   end
@@ -1090,7 +1434,7 @@ end)
         self.assertEqual(self.publish_fixture(out, "first").returncode, 0)
         history = out / "history.jsonl"
         latest = out / "latest.json"
-        for fragment in (b'{"at":"partial"', b'not-json\n'):
+        for fragment in (b'{"at":"partial"', b'not-json\n', b'null\n'):
             with self.subTest(fragment=fragment):
                 history.write_bytes(fragment)
                 before = latest.read_bytes()
@@ -1350,6 +1694,55 @@ require('node:module').syncBuiltinESMExports();
                 self.assertFalse(self.output.exists())
         self.assertEqual(self.calls_made(), [])
 
+    def test_scope_descriptor_must_match_validated_identity(self):
+        substitute = self.root / "substitute.json"
+        substitute.write_bytes(self.scope.read_bytes())
+        preload = self.root / "substitute-scope.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const open = fs.openSync;
+fs.openSync = (path, ...args) => open(path === APPROVED ? SUBSTITUTE : path, ...args);
+require('node:module').syncBuiltinESMExports();
+""".replace("APPROVED", json.dumps(str(self.scope))).replace("SUBSTITUTE", json.dumps(str(substitute))))
+        refused = self.run_scanner(preload=preload)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertEqual(json.loads(refused.stdout)["status"], "ERROR")
+        self.assertEqual(self.calls_made(), [])
+
+    def test_handoff_rechecks_directory_stream_and_offset(self):
+        for case, expected in (
+            ("directory", "report_directory_changed"),
+            ("stdout", "report_stdout_alias"),
+            ("offset", "report_commit_offset_unverified"),
+        ):
+            with self.subTest(case=case):
+                self.output = self.root.resolve() / case
+                self.output.mkdir()
+                (self.output / "history.jsonl").write_text("")
+                preload = self.root / f"handoff-{case}.cjs"
+                preload.write_text("""
+const fs = require('node:fs');
+const child = require('node:child_process');
+const mode = MODE;
+let publishing = false;
+const chdir = process.chdir.bind(process);
+process.chdir = path => { chdir(path); publishing = true; };
+const lstat = fs.lstatSync;
+fs.lstatSync = (path, ...args) => lstat(publishing && path === '.' && mode === 'directory' ? '..' : path, ...args);
+const fstat = fs.fstatSync;
+fs.fstatSync = (fd, ...args) => publishing && fd === 1 && mode === 'stdout'
+  ? lstat('history.jsonl', ...args) : fstat(fd, ...args);
+const exec = child.execFileSync;
+child.execFileSync = (file, args, ...options) => mode === 'offset' && args[1] === 'publish'
+  ? 'not-an-offset' : exec(file, args, ...options);
+require('node:module').syncBuiltinESMExports();
+""".replace("MODE", json.dumps(case)))
+                refused = self.run_scanner(preload=preload)
+                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                self.assertIn(expected, refused.stderr)
+                self.assertEqual((self.output / "history.jsonl").read_bytes(), b"")
+                self.assertFalse((self.output / "latest.json").exists())
+
     def test_output_argument_with_parent_component_is_refused_before_normalization(self):
         target = self.root / "target"
         (target / "child").mkdir(parents=True)
@@ -1446,22 +1839,27 @@ require('node:module').syncBuiltinESMExports();
     def test_open_nonreading_pipes_have_a_bounded_drain(self):
         for destination in ("stdout", "stderr"):
             with self.subTest(destination=destination):
-                read_fd, write_fd = os.pipe()
-                try:
-                    with os.fdopen(write_fd, "wb") as pipe:
-                        os.set_blocking(pipe.fileno(), False)
-                        with self.assertRaises(BlockingIOError):
-                            for _ in range(1024):
-                                os.write(pipe.fileno(), b"x" * 4096)
-                        result = self.run_scanner(fixture_mode="real_conflict", large_report=True,
-                                                  quiet=False, **{destination: pipe})
-                    self.assertEqual(result.returncode, 1, result.stderr)
-                    report = json.loads((self.output / "latest.json").read_text())
-                    self.assertEqual(report["status"], "CONFLICT")
-                    if destination == "stderr":
-                        self.assertEqual(json.loads(result.stdout), report)
-                finally:
-                    os.close(read_fd)
+                preload = self.root / f"unread-{destination}.cjs"
+                marker = self.root / f"pending-{destination}"
+                preload.write_text("""
+const fs = require('node:fs');
+const stream = process[DESTINATION];
+const write = stream.write.bind(stream);
+stream.write = (...args) => {
+  if (typeof args.at(-1) !== 'function') return write(...args);
+  fs.writeFileSync(MARKER, 'write callback pending');
+  return false;
+};
+const timer = global.setTimeout;
+global.setTimeout = (callback, delay, ...args) => timer(callback, delay === 4000 ? 50 : delay, ...args);
+""".replace("DESTINATION", json.dumps(destination)).replace("MARKER", json.dumps(str(marker))))
+                result = self.run_scanner(fixture_mode="real_conflict", quiet=False, preload=preload)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(marker.read_text(), "write callback pending")
+                report = json.loads((self.output / "latest.json").read_text())
+                self.assertEqual(report["status"], "CONFLICT")
+                if destination == "stderr":
+                    self.assertEqual(json.loads(result.stdout), report)
         self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 2)
 
     def test_partial_json_delivery_returns_error_and_keeps_durable_ok_report(self):
@@ -1916,6 +2314,44 @@ require('node:module').syncBuiltinESMExports();
         self.assertEqual(list(created.iterdir()), [])
         self.assertEqual(self.calls_made(), [])
 
+    def test_parent_identity_is_stable_at_mkdir_and_directory_fsync(self):
+        root = self.root.resolve()
+        substitute = root / "substitute"
+        substitute.mkdir()
+        for phase in ("mkdir", "fsync"):
+            with self.subTest(phase=phase):
+                parent = root / phase
+                parent.mkdir()
+                self.output = parent / "output"
+                preload = self.root / f"parent-{phase}.cjs"
+                preload.write_text("""
+const fs = require('node:fs');
+const lstat = fs.lstatSync;
+const open = fs.openSync;
+const fstat = fs.fstatSync;
+let creating = false;
+let parentFd;
+fs.lstatSync = (path, ...args) => {
+  if (path === TARGET && new Error().stack.includes('at outputDirectory')) creating = true;
+  return lstat(PHASE === 'mkdir' && creating && path === PARENT ? SUBSTITUTE : path, ...args);
+};
+fs.openSync = (path, ...args) => {
+  const fd = open(path, ...args);
+  if (path === PARENT) parentFd = fd;
+  return fd;
+};
+fs.fstatSync = (fd, ...args) => PHASE === 'fsync' && fd === parentFd
+  ? lstat(SUBSTITUTE, ...args) : fstat(fd, ...args);
+require('node:module').syncBuiltinESMExports();
+""".replace("PHASE", json.dumps(phase)).replace("TARGET", json.dumps(str(self.output)))
+                     .replace("PARENT", json.dumps(str(parent))).replace("SUBSTITUTE", json.dumps(str(substitute))))
+                refused = self.run_scanner(preload=preload)
+                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                self.assertIn("report_directory_changed", refused.stderr)
+                self.assertEqual(self.output.exists(), phase == "fsync")
+                self.assertFalse((self.output / "latest.json").exists())
+        self.assertEqual(self.calls_made(), [])
+
     def test_canary_rejects_equal_file_identities_across_report_directories(self):
         self.output = self.output.resolve()
         self.output.mkdir()
@@ -1953,7 +2389,7 @@ end
 File.singleton_class.prepend(HistoryDescriptorFixture)
 """.replace("SCHEDULED", json.dumps(str(scheduled_history))))
         scope = self.scope.stat()
-        args = [*self.publisher_command(self.output, preload), str(self.scope.resolve()),
+        args = [*self.publisher_command(self.output, preload),
                 str(scope.st_dev), str(scope.st_ino), str(scheduled)]
         refused = subprocess.run(args, cwd=self.output, input=self.report_input(self.report_time("first")),
                                  capture_output=True, text=True, timeout=10, check=False)
@@ -1962,6 +2398,36 @@ File.singleton_class.prepend(HistoryDescriptorFixture)
         self.assertEqual(scheduled_history.read_text(), "previous")
         self.assertEqual(local.read_text(), "")
         self.assertFalse((self.output / ".report-journal").exists())
+
+    def test_publisher_checks_scope_identity_against_report_files(self):
+        for location in ("local", "scheduled"):
+            with self.subTest(location=location):
+                out = self.root / location
+                scheduled = self.root / f"{location}-scheduled"
+                out.mkdir()
+                scheduled.mkdir()
+                scope = (out if location == "local" else scheduled) / "history.jsonl"
+                scope.write_bytes(b"untouched")
+                stat = scope.stat()
+                args = [*self.publisher_command(out), str(stat.st_dev), str(stat.st_ino), str(scheduled)]
+                refused = subprocess.run(args, cwd=out, input=self.report_input(self.report_time("first")),
+                                         capture_output=True, text=True, timeout=10, check=False)
+                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                self.assertIn("installation_scope_report_alias", refused.stderr)
+                self.assertEqual(scope.read_bytes(), b"untouched")
+                self.assertFalse((out / ".report-journal").exists())
+
+    def test_publisher_refuses_wrong_working_directory(self):
+        self.output.mkdir()
+        other = self.root / "other"
+        other.mkdir()
+        refused = subprocess.run(self.publisher_command(self.output), cwd=other,
+                                 input=self.report_input(self.report_time("first")),
+                                 capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("report_directory_changed", refused.stderr)
+        self.assertEqual(list(other.iterdir()), [])
+        self.assertEqual(list(self.output.iterdir()), [])
 
     def test_symlinked_output_file_cannot_replace_scheduled_report(self):
         scheduled = self.root / '.merglbot' / 'codeql-conflict'
