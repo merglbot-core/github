@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -83,6 +83,21 @@ test('ambiguous or unsupported approval documents are rejected', t => {
   }
 });
 
+test('duplicate JSON members are rejected, including escaped spellings', t => {
+  const { path } = scopeFixture(t);
+  const prefix = '{"version":1,"organization":"example-audit",';
+  for (const body of [
+    '"repositories":[{"id":99,"name":"other"}],"repositories":[{"id":21,"name":"one"}]}',
+    '"repositories":[{"id":99,"\\u0069d":21,"name":"one"}]}',
+  ]) {
+    writeFileSync(path, prefix + body);
+    assert.throws(() => readApprovedScope(path), { message: 'invalid_installation_scope' });
+  }
+  writeFileSync(path, '{\n "repositories": [{"name": "one", "i\\u0064": 21}],\n'
+    + '"organization": "example-audit", "version": 1\n}');
+  assert.deepEqual(readApprovedScope(path).document, { ...approved, repositories: [approved.repositories[0]] });
+});
+
 test('all pages match before archived and disabled repositories are excluded', t => {
   const { path } = scopeFixture(t);
   const [first, second, third] = approved.repositories;
@@ -92,6 +107,68 @@ test('all pages match before archived and disabled repositories are excluded', t
     { total_count: 3, repositories: [installationRepo(second, { archived: true })] },
   ]);
   assert.deepEqual(repositories, [{ id: active.id, name: active.name, full_name: active.full_name }]);
+});
+
+test('selection refuses stale approval before inspecting installation pages', t => {
+  const { path } = scopeFixture(t);
+  const snapshot = readApprovedScope(path);
+  const replacement = path + '.replacement';
+  writeFileSync(replacement, JSON.stringify({ ...approved, organization: 'other-audits' }));
+  renameSync(replacement, path);
+  const pages = [{ get total_count() { assert.fail('inspected pages with stale approval'); } }];
+  assert.throws(() => selectInstallationRepositories(snapshot, pages), { message: 'invalid_installation_scope' });
+});
+
+test('selection detects a real file replacement during page validation', t => {
+  const { path } = scopeFixture(t);
+  const snapshot = readApprovedScope(path);
+  const [first, second, third] = approved.repositories.map(repo => installationRepo(repo));
+  const replacement = path + '.replacement';
+  writeFileSync(replacement, JSON.stringify({ ...approved, repositories: approved.repositories.slice(1) }));
+  let replaced = false;
+  Object.defineProperty(third, 'disabled', {
+    get() {
+      renameSync(replacement, path);
+      replaced = true;
+      return false;
+    },
+  });
+  const pages = [{ total_count: 3, repositories: [first, second, third] }];
+  assert.throws(() => selectInstallationRepositories(snapshot, pages), { message: 'invalid_installation_scope' });
+  assert.equal(replaced, true);
+  assert.deepEqual(readApprovedScope(path).document.repositories, approved.repositories.slice(1));
+});
+
+test('selection requires a snapshot issued by the scope reader', t => {
+  const { path } = scopeFixture(t);
+  const snapshot = readApprovedScope(path);
+  const other = { ...approved, repositories: [{ id: 99, name: 'other' }] };
+  const pages = [{ total_count: 1, repositories: [installationRepo(other.repositories[0])] }];
+  assert.throws(
+    () => selectInstallationRepositories({ ...snapshot, document: other }, pages),
+    { message: 'invalid_installation_scope' },
+  );
+});
+
+test('non-ASCII spellings are rejected before case-insensitive comparison', t => {
+  const document = { version: 1, organization: 'key-audit', repositories: [{ id: 21, name: 'kit' }] };
+  const { path } = scopeFixture(t, JSON.stringify(document));
+  const snapshot = readApprovedScope(path);
+  const valid = { ...document.repositories[0], full_name: 'Key-Audit/Kit', archived: false, disabled: false };
+  const page = repo => [{ total_count: 1, repositories: [repo] }];
+  assert.deepEqual(selectInstallationRepositories(snapshot, page(valid)), [
+    { id: valid.id, name: valid.name, full_name: valid.full_name },
+  ]);
+  for (const override of [
+    { name: '\u212ait' },
+    { full_name: 'Key-Audit/\u212ait' },
+    { full_name: '\u212aey-Audit/Kit' },
+  ]) {
+    assert.throws(
+      () => selectInstallationRepositories(snapshot, page({ ...valid, ...override })),
+      { message: 'installation_scope_mismatch' },
+    );
+  }
 });
 
 test('missing, duplicate, foreign and malformed installation records fail closed', t => {
