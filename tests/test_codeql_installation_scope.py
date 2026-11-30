@@ -760,6 +760,78 @@ end)
         self.assertEqual([json.loads(row)["at"] for row in history.read_text().splitlines()],
                          [self.report_time("previous"), self.report_time("retried")])
 
+    def test_publish_rejects_replacement_of_verified_baseline_identity(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        self.assertEqual(self.publish_fixture(out, "first").returncode, 0)
+        latest, history = (out / name for name in ("latest.json", "history.jsonl"))
+        before = latest.read_bytes(), history.read_bytes()
+        preload = self.root / "replace-baseline.rb"
+        preload.write_text("""
+File.singleton_class.prepend(Module.new do
+  def lstat(path)
+    stat = super
+    publishing = caller_locations(1, 4).any? { |frame| frame.base_label == 'publish_transaction' }
+    if path == 'latest.json' && publishing && !@replaced
+      @replaced = true
+      rename(path, 'original-latest')
+      File.binwrite(path, File.binread('original-latest'))
+      File.chmod(0o600, path)
+    end
+    stat
+  end
+end)
+""")
+        refused = self.publish_fixture(out, "refused", preload)
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("report_files_changed", refused.stderr)
+        self.assertEqual((latest.read_bytes(), history.read_bytes()), before)
+        self.assertNotEqual(latest.stat().st_ino, (out / "original-latest").stat().st_ino)
+        for name in (".report-latest.pending", ".report-journal.pending", ".report-journal"):
+            self.assertFalse((out / name).exists(), name)
+
+    def test_publish_reports_success_when_commit_is_recovered_after_directory_sync_error(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        self.assertEqual(self.publish_fixture(out, "first").returncode, 0)
+        preload = self.root / "sync-error-after-commit.rb"
+        preload.write_text("""
+module CommitSyncFailure
+  class << self
+    attr_accessor :pending
+  end
+end
+
+File.singleton_class.prepend(Module.new do
+  def rename(before, after)
+    super
+    CommitSyncFailure.pending = true if after == 'latest.json'
+  end
+end)
+
+File.prepend(Module.new do
+  def fsync
+    if path == '.' && CommitSyncFailure.pending
+      CommitSyncFailure.pending = false
+      File.write('injected-sync-error', '')
+      raise Errno::EIO, 'fixture_sync_error_after_commit'
+    end
+    super
+  end
+end)
+""")
+        result = self.publish_fixture(out, "committed", preload)
+        self.assertTrue((out / "injected-sync-error").is_file())
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        history = out / "history.jsonl"
+        latest = json.loads((out / "latest.json").read_bytes())
+        self.assertEqual(result.stdout.strip(), str(history.stat().st_size))
+        self.assertEqual(latest["history_end_offset"], result.stdout.strip())
+        self.assertEqual(latest["at"], self.report_time("committed"))
+        self.assertEqual([json.loads(line)["at"] for line in history.read_bytes().splitlines()],
+                         [self.report_time(label) for label in ("first", "committed")])
+        self.assertFalse((out / ".report-journal").exists())
+
     def test_interrupted_publish_recovers_on_either_side_of_rename(self):
         for point, expected in (("before", ["first", "last"]),
                                 ("after", ["first", "interrupted", "last"])):
@@ -828,12 +900,17 @@ end)
             ("wrong_stage_offset", False, "report_transaction_unverified"),
             ("different_latest", True, "report_transaction_unverified"),
             ("different_append", True, "report_transaction_unverified"),
+            ("different_rollback_append", False, "report_transaction_unverified"),
         ):
             with self.subTest(case=case):
                 out = self.root / case
                 out.mkdir()
                 initial = self.publish_fixture(out, "first")
                 self.assertEqual(initial.returncode, 0, initial.stderr)
+                if case == "different_latest":
+                    # Keep a distinct inode live while both journal identities are allocated.
+                    replacement = out / "latest-replacement"
+                    replacement.touch(mode=0o600)
                 preload = self.root / f"stop-{case}.rb"
                 preload.write_text(f"""
 File.singleton_class.prepend(Module.new do
@@ -869,11 +946,13 @@ end)
                     report["history_end_offset"] = "0"
                     stage.write_text(json.dumps(report))
                 elif case == "different_latest":
-                    replacement = out / "latest-replacement"
+                    stat = replacement.stat()
+                    for key in ("old_latest", "new_latest"):
+                        self.assertNotEqual([stat.st_dev, stat.st_ino], record[key])
                     replacement.write_bytes(latest.read_bytes())
                     replacement.replace(latest)
-                elif case == "different_append":
-                    # The committed tail still parses to the same object at the same offset.
+                elif case in ("different_append", "different_rollback_append"):
+                    # The tail still parses to the same object at the same offset.
                     data = history.read_bytes()
                     offset = record["offset"]
                     reordered = dict(reversed(tuple(json.loads(record["row"]).items())))
@@ -1253,7 +1332,7 @@ File.prepend(Module.new do
   def write(bytes)
     return super unless path == 'history.jsonl'
 
-    super(bytes.byteslice(0, 4) + "\\x00" * 8)
+    super(bytes.byteslice(0, 12))
     flush
     Process.kill('KILL', Process.pid)
   end
@@ -1263,8 +1342,8 @@ end)
         self.assertEqual(interrupted.returncode, -9, interrupted.stderr)
         torn = history.read_bytes()
         self.assertEqual(torn[:len(prefix)], prefix)
-        self.assertIn(b"\x00", torn[len(prefix):])
         self.assertTrue(journal.is_file())
+        self.assertEqual(torn[len(prefix):], json.loads(journal.read_bytes())["row"].encode()[:12])
         self.assertEqual(latest.read_bytes(), previous_latest)
 
         # Damage an older committed row while leaving the row matching latest intact.

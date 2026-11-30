@@ -293,9 +293,8 @@ module ReportPublication
     }
   end
 
-  def verify_alignment(history, end_offset = history.size, require_offset: false)
+  def verify_alignment(history, end_offset = history.size, latest_stat:, require_offset: false)
     tail = verify_tail(history, end_offset)
-    latest_stat = checked_stat(LATEST)
     latest = latest_stat && JSON.parse(read_report_file(LATEST, latest_stat))
     expected = latest_stat && report_history_row(latest)
     raise 'report_history_mismatch' unless tail == expected
@@ -359,14 +358,16 @@ module ReportPublication
 
     raise 'report_history_changed' unless record.fetch('prefix_sha256') == history_prefix_sha256(history, offset)
 
-    latest = inode(checked_stat(LATEST))
+    latest_stat = checked_stat(LATEST)
+    latest = inode(latest_stat)
     stage = inode(checked_stat(LATEST_STAGE))
     bindings = { HISTORY => inode(history.stat), JOURNAL => inode(journal_stat),
                  LATEST => latest, LATEST_STAGE => stage }
     history.seek(offset)
     appended = history.read(size - offset)
-    if latest == record.fetch('old_latest')
-      verify_alignment(history, offset, require_offset: true)
+    rolled_back = latest == record.fetch('old_latest')
+    if rolled_back
+      verify_alignment(history, offset, require_offset: true, latest_stat: latest_stat)
       # A missing stage may be discarded when the committed history is intact
       # and no bytes need to be removed.
       if size > offset || stage
@@ -375,6 +376,8 @@ module ReportPublication
       end
 
       if size > offset
+        raise 'report_transaction_unverified' unless appended && row.start_with?(appended)
+
         assert_file_identities(bindings)
         history.truncate(offset)
       end
@@ -384,17 +387,19 @@ module ReportPublication
     history.flush
     # A prior recovery may have truncated successfully but failed its fsync.
     history.fsync
-    verify_alignment(history, require_offset: true)
+    verify_alignment(history, require_offset: true, latest_stat: latest_stat)
     sync_directory
     remove_journal(bindings)
+    rolled_back ? :rolled_back : :committed
   end
 
   def publish_transaction(history, report, row, path, expected, isolation)
     raise 'report_history_changed' unless inode(history.stat) == inode(checked_stat(HISTORY))
 
     recover(history)
-    old_latest = inode(checked_stat(LATEST))
-    baseline = verify_alignment(history)
+    baseline_stat = checked_stat(LATEST)
+    old_latest = inode(baseline_stat)
+    baseline = verify_alignment(history, latest_stat: baseline_stat)
     if baseline
       committed_at = scan_started_at(baseline.fetch('at'))
       raise 'future_committed_report_timestamp' if committed_at > Time.now
@@ -440,7 +445,8 @@ module ReportPublication
 
       rename_durably(LATEST_STAGE, LATEST)
     rescue StandardError
-      recover(history, expected_journal: journal)
+      return end_offset if recover(history, expected_journal: journal) == :committed
+
       raise
     end
     remove_journal({ HISTORY => record[:history], LATEST => new_latest, LATEST_STAGE => nil, JOURNAL => journal })
