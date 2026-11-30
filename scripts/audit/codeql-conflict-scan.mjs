@@ -75,7 +75,9 @@ function readArguments(args) {
     if (arg === '--org') onlyOrgs.push(value.toLowerCase());
     if (arg === '--installation-scope') {
       if (scopeFile) throw new Error('invalid_arguments');
-      scopeFile = resolve(value);
+      // Let the filesystem resolve components in order, including links and '..'.
+      const cwd = process.cwd();
+      scopeFile = isAbsolute(value) ? value : cwd + (cwd.endsWith(sep) ? '' : sep) + value;
     }
     if (arg === '--output-dir') {
       if (isolatedOutput) throw new Error('invalid_arguments');
@@ -201,12 +203,16 @@ function outputDirectory({ create = false } = {}) {
   const target = localPath(isolatedOutput || SCHEDULED_DIR);
   const scheduledPath = localPath(SCHEDULED_DIR);
   if (isolatedOutput) assertIsolatedPath(target, scheduledPath);
+  const scheduledIdentity = isolatedOutput && referencedStat(scheduledPath);
 
   let path = parse(target).root;
   let stat = outputStat(path);
   const parents = [];
   let checkedBeforeCreate = false;
   for (const component of target.slice(path.length).split(sep).filter(Boolean)) {
+    if (sameInode(stat, scheduledIdentity) && REPORT_FILES.includes(component.toLowerCase())) {
+      throw new Error('output_must_be_isolated');
+    }
     const parent = path;
     const edge = { parent, stat, createdChild: false };
     parents.push(edge);
@@ -255,7 +261,7 @@ function initialize() {
   argumentsValidated = true;
   if (scopeFile) {
     scopeIdentity = referencedStat(scopeFile);
-    assertScopeOutsideReport(isolatedOutput);
+    assertScopeOutsideReports();
   }
   checkReportDescriptor(1, 'stdout');
   checkReportDescriptor(2, 'stderr');
@@ -269,9 +275,12 @@ function initialize() {
   }
 }
 
-function assertScopeOutsideReport(path) {
-  if (scopeIdentity && REPORT_FILES.some(file => sameInode(scopeIdentity, referencedStat(join(path, file))))) {
-    throw new Error('installation_scope_report_alias');
+function assertScopeOutsideReports() {
+  if (!scopeIdentity) return;
+  for (const directory of [SCHEDULED_DIR, isolatedOutput]) {
+    if (REPORT_FILES.some(file => sameInode(scopeIdentity, referencedStat(join(directory, file))))) {
+      throw new Error('installation_scope_report_alias');
+    }
   }
 }
 
@@ -699,7 +708,7 @@ function publishReport(json) {
   // Relative writes remain bound to this directory even if its name changes.
   process.chdir(destination.path);
   assertDestination();
-  assertScopeOutsideReport(destination.path);
+  assertScopeOutsideReports();
   checkReportDescriptor(1, 'stdout');
   checkReportDescriptor(2, 'stderr');
   let offset;

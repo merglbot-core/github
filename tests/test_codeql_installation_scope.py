@@ -1,5 +1,6 @@
 """Offline contract for the CodeQL scanner's installation-only canary mode."""
 
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import select
@@ -25,6 +26,7 @@ class InstallationScopeTest(unittest.TestCase):
         self.bin.mkdir()
         self.calls = self.root / "calls.jsonl"
         self.proof = self.root / "environment-proof.json"
+        self.report_times = {}
         self.output = self.root / "isolated-output"
         self.scope = self.root / "approved.json"
         self.scope.write_text(json.dumps({
@@ -198,7 +200,7 @@ else:
 
     def run_scanner(self, *, token=True, fixture_mode=None, org="merglbot-core", large_report=False,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, quiet=True, json_report=True,
-                    preload=None, leading_args=()):
+                    preload=None, leading_args=(), scope_argument=None):
         scope = json.loads(self.scope.read_text())
         scope["organization"] = org
         if fixture_mode in ("partial", "partial_conflict", "malformed_second"):
@@ -219,7 +221,8 @@ else:
         args = ["node"]
         if preload is not None:
             args.extend(["--require", str(preload)])
-        args.extend([str(SCRIPT), *leading_args, "--installation-scope", str(self.scope), "--output-dir", str(self.output)])
+        args.extend([str(SCRIPT), *leading_args, "--installation-scope",
+                     scope_argument or str(self.scope), "--output-dir", str(self.output)])
         if json_report:
             args.append("--json")
         if quiet:
@@ -287,7 +290,16 @@ else:
         return json.dumps({"at": at, "status": status, "repos_swept": 1, "repos_active": 1,
                            "conflicts": [], "unswept": []})
 
-    def publish_fixture(self, out, at, preload=None):
+    def report_time(self, label):
+        if label not in self.report_times:
+            epoch = datetime(2026, 11, 30, tzinfo=timezone.utc)
+            self.report_times[label] = (epoch + timedelta(seconds=len(self.report_times))).isoformat()
+        return self.report_times[label]
+
+    def publish_fixture(self, out, label, preload=None):
+        return self.publish_at(out, self.report_time(label), preload)
+
+    def publish_at(self, out, at, preload=None):
         return subprocess.run(self.publisher_command(out, preload), cwd=out, input=self.report_input(at),
                               env={"PATH": os.environ["PATH"]}, capture_output=True, text=True,
                               timeout=10, check=False)
@@ -299,14 +311,37 @@ else:
         self.assertEqual(initial.returncode, 0, initial.stderr)
         reports = (out / "latest.json", out / "history.jsonl")
         before = [path.read_bytes() for path in reports]
-        for timestamp in ("", None, 12):
+        for timestamp in ("", None, 12, "invalid timestamp"):
             with self.subTest(timestamp=timestamp):
-                invalid = self.publish_fixture(out, timestamp)
+                invalid = self.publish_at(out, timestamp)
                 self.assertEqual(invalid.returncode, 1, invalid.stderr)
                 self.assertIn("invalid_report_timestamp", invalid.stderr)
                 self.assertEqual([path.read_bytes() for path in reports], before)
         following = self.publish_fixture(out, "following")
         self.assertEqual(following.returncode, 0, following.stderr)
+
+    def test_older_scan_cannot_replace_newer_committed_report(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        newer_start = "2026-11-30T07:20:00Z"
+        older_start = "2026-11-30T08:15:00+01:00"
+        newest_start = "2026-11-30T07:25:00Z"
+        committed = self.publish_at(out, newer_start)
+        self.assertEqual(committed.returncode, 0, committed.stderr)
+        latest, history = out / "latest.json", out / "history.jsonl"
+        before = (latest.read_bytes(), history.read_bytes())
+
+        stale = self.publish_at(out, older_start)
+        self.assertEqual(stale.returncode, 1, stale.stderr)
+        self.assertIn("stale_report", stale.stderr)
+        self.assertEqual((latest.read_bytes(), history.read_bytes()), before)
+        self.assertFalse((out / ".report-journal").exists())
+
+        next_report = self.publish_at(out, newest_start)
+        self.assertEqual(next_report.returncode, 0, next_report.stderr)
+        self.assertEqual(json.loads(latest.read_bytes())["at"], newest_start)
+        self.assertEqual([json.loads(line)["at"] for line in history.read_bytes().splitlines()],
+                         [newer_start, newest_start])
 
     def test_existing_non_object_latest_is_refused_with_empty_history(self):
         for value in (None, [], False):
@@ -324,6 +359,38 @@ else:
                 self.assertEqual(latest.read_bytes(), previous)
                 self.assertEqual(history.read_bytes(), b"")
                 self.assertFalse((out / ".report-journal").exists())
+
+    def test_malformed_projected_report_fields_are_refused_without_repair(self):
+        crash = self.root / "interruption.rb"
+        crash.write_text("""
+File.singleton_class.prepend(Module.new do
+  def rename(source, destination)
+    super
+    Process.kill('KILL', Process.pid) if destination == '.report-journal'
+  end
+end)
+""")
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                out = self.root / f"report-{staged}"
+                out.mkdir()
+                self.assertEqual(self.publish_fixture(out, "previous").returncode, 0)
+                if staged:
+                    self.assertEqual(self.publish_fixture(out, "pending", crash).returncode, -9)
+                report_file = out / (".report-latest.pending" if staged else "latest.json")
+                report = json.loads(report_file.read_bytes())
+                report["unswept"] = {}
+                report_file.write_text(json.dumps(report))
+                paths = [report_file, out / "latest.json", out / "history.jsonl"]
+                if staged:
+                    paths.append(out / ".report-journal")
+                before = [path.read_bytes() for path in paths]
+
+                refused = self.publish_fixture(out, "next")
+                category = "report_transaction_unverified" if staged else "report_history_mismatch"
+                self.assertEqual(refused.returncode, 1, refused.stderr)
+                self.assertIn(category, refused.stderr)
+                self.assertEqual([path.read_bytes() for path in paths], before)
 
     def test_failed_history_append_never_publishes_latest(self):
         out = self.root / "publisher"
@@ -564,7 +631,7 @@ TracePoint.new(:end) do |event|
   event.self.const_set(:MAX_BYTES, 384)
 end.enable
 """)
-        report = json.loads(self.report_input("oversized"))
+        report = json.loads(self.report_input(self.report_time("oversized")))
         report["errors"] = ["x"] * 40
         compact = json.dumps(report, separators=(",", ":"))
         self.assertLess(len(compact), 384)
@@ -640,7 +707,7 @@ end)
         self.assertFalse((out / ".report-journal").exists())
         self.assertEqual(self.publish_fixture(out, "retried").returncode, 0)
         self.assertEqual([json.loads(row)["at"] for row in history.read_text().splitlines()],
-                         ["previous", "retried"])
+                         [self.report_time("previous"), self.report_time("retried")])
 
     def test_interrupted_publish_recovers_on_either_side_of_rename(self):
         for point, expected in (("before", ["first", "last"]),
@@ -668,8 +735,9 @@ end)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertFalse((out / ".report-journal").exists())
                 self.assertEqual([json.loads(line)["at"]
-                                  for line in (out / "history.jsonl").read_text().splitlines()], expected)
-                self.assertEqual(json.loads((out / "latest.json").read_text())["at"], "last")
+                                  for line in (out / "history.jsonl").read_text().splitlines()],
+                                 [self.report_time(label) for label in expected])
+                self.assertEqual(json.loads((out / "latest.json").read_text())["at"], self.report_time("last"))
 
     def test_version_two_keeps_journal_when_committed_boundary_is_missing(self):
         out = self.root / "committed"
@@ -689,7 +757,7 @@ end)
         latest, history, journal = (out / name for name in ("latest.json", "history.jsonl", ".report-journal"))
         self.assertTrue(journal.is_file())
         committed = json.loads(latest.read_bytes())
-        self.assertEqual(committed["at"], "interrupted")
+        self.assertEqual(committed["at"], self.report_time("interrupted"))
         committed.pop("history_end_offset")
         latest.write_text(json.dumps(committed))
         files = [latest, history, journal]
@@ -727,7 +795,8 @@ end)
         retry = self.publish_fixture(out, "retried")
         self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assertEqual([json.loads(line)["at"]
-                          for line in (out / "history.jsonl").read_text().splitlines()], ["first", "retried"])
+                          for line in (out / "history.jsonl").read_text().splitlines()],
+                         [self.report_time("first"), self.report_time("retried")])
 
     def test_recovers_torn_append_only_with_intact_committed_prefix(self):
         out = self.root / "publisher"
@@ -760,7 +829,8 @@ end)
         self.assertEqual(latest.read_bytes(), previous_latest)
 
         # Damage an older committed row while leaving the row matching latest intact.
-        changed = torn.replace(b'"first"', b'"other"', 1)
+        first_start = self.report_time("first").encode()
+        changed = torn.replace(first_start, first_start.replace(b"2026", b"2025", 1), 1)
         self.assertNotEqual(changed, torn)
         history.write_bytes(changed)
         refused = self.publish_fixture(out, "not-committed")
@@ -775,8 +845,8 @@ end)
         self.assertEqual(retried.returncode, 0, retried.stderr)
         self.assertEqual(history.read_bytes()[:len(prefix)], prefix)
         self.assertEqual([json.loads(line)["at"] for line in history.read_text().splitlines()],
-                         ["first", "latest", "retried"])
-        self.assertEqual(json.loads(latest.read_text())["at"], "retried")
+                         [self.report_time(label) for label in ("first", "latest", "retried")])
+        self.assertEqual(json.loads(latest.read_text())["at"], self.report_time("retried"))
         self.assertFalse(journal.exists())
 
     def test_legacy_report_gains_a_durable_boundary_before_the_next_append(self):
@@ -806,7 +876,7 @@ end)
         retried = self.publish_fixture(out, "retried")
         self.assertEqual(retried.returncode, 0, retried.stderr)
         self.assertEqual([json.loads(line)["at"] for line in history.read_text().splitlines()],
-                         ["legacy", "retried"])
+                         [self.report_time("legacy"), self.report_time("retried")])
         self.assertEqual(json.loads(latest.read_bytes())["history_end_offset"], str(history.stat().st_size))
 
     def test_legacy_version_one_recovery_without_boundary_only_recovers_intact_history(self):
@@ -859,7 +929,7 @@ end)
                 else:
                     self.assertEqual(retried.returncode, 0, retried.stderr)
                     self.assertTrue(history.read_bytes().startswith(before))
-                    self.assertEqual(json.loads(latest.read_bytes())["at"], "retried")
+                    self.assertEqual(json.loads(latest.read_bytes())["at"], self.report_time("retried"))
                     self.assertFalse(journal.exists())
 
     def test_recovery_can_discard_missing_stage_before_append(self):
@@ -890,8 +960,8 @@ end)
         self.assertFalse(journal.exists())
         self.assertTrue(history.read_bytes().startswith(before[1]))
         self.assertEqual([json.loads(line)["at"] for line in history.read_text().splitlines()],
-                         ["committed", "retried"])
-        self.assertEqual(json.loads(latest.read_bytes())["at"], "retried")
+                         [self.report_time("committed"), self.report_time("retried")])
+        self.assertEqual(json.loads(latest.read_bytes())["at"], self.report_time("retried"))
 
     def test_stage_is_synced_before_journal_becomes_visible(self):
         out = self.root / "publisher"
@@ -1010,7 +1080,7 @@ end)
                                     env={"PATH": os.environ["PATH"]})
 
         def submit_and_wait(process, at, marker):
-            process.stdin.write(self.report_input(at))
+            process.stdin.write(self.report_input(self.report_time(at)))
             process.stdin.close()
             deadline = time.monotonic() + 4
             while not (out / marker).exists() and process.poll() is None:
@@ -1036,8 +1106,8 @@ end)
             self.assertEqual(first.wait(timeout=10), 0, first.stderr.read())
             self.assertEqual(int(first.stdout.read()), len(history.read_bytes().splitlines(keepends=True)[0]))
         rows = [json.loads(row) for row in history.read_text().splitlines()]
-        self.assertEqual([row["at"] for row in rows], ["first", "second"])
-        self.assertEqual(json.loads((out / "latest.json").read_text())["at"], "second")
+        self.assertEqual([row["at"] for row in rows], [self.report_time("first"), self.report_time("second")])
+        self.assertEqual(json.loads((out / "latest.json").read_text())["at"], self.report_time("second"))
 
     def test_world_writable_output_is_refused_before_api_reads(self):
         out = self.root / ".merglbot/codeql-conflict"
@@ -1074,7 +1144,7 @@ end)
         history = out / "history.jsonl"
         before = latest.read_bytes()
         with history.open("a") as stream:
-            stream.write(json.dumps({"at": "orphan", "status": "OK", "swept": 1, "active": 1,
+            stream.write(json.dumps({"at": self.report_time("orphan"), "status": "OK", "swept": 1, "active": 1,
                                      "conflicts": [], "unswept": 0}) + "\n")
         retained = history.read_bytes()
         result = self.publish_fixture(out, "retry")
@@ -1184,19 +1254,37 @@ require('node:module').syncBuiltinESMExports();
         self.assertEqual((regular_file.returncode, regular_file.stdout, regular_file.stderr), (1, "", ""))
         self.assertEqual(self.calls_made(), [])
 
+    def test_scope_argument_components_are_resolved_by_the_filesystem(self):
+        relative = "scope-fixture/../approved.json"
+        preload = self.root / "scope-resolution.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const stat = fs.statSync;
+const open = fs.openSync;
+const scopeArgument = process.cwd() + '/' + RAW_ARGUMENT;
+fs.statSync = (path, ...args) => stat(path === scopeArgument ? SCOPE_FILE : path, ...args);
+fs.openSync = (path, ...args) => open(path === scopeArgument ? SCOPE_FILE : path, ...args);
+require('node:module').syncBuiltinESMExports();
+""".replace("RAW_ARGUMENT", json.dumps(relative)).replace("SCOPE_FILE", json.dumps(str(self.scope.resolve()))))
+        result = self.run_scanner(preload=preload, scope_argument=relative)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "OK")
+
     def test_pending_report_paths_must_be_disjoint_from_scope_identity(self):
         self.output = self.output.resolve()
         scope = self.scope.resolve()
         before = scope.read_bytes()
         preload = self.root / "scope-report-identity.cjs"
-        for name in (".report-latest.pending", ".report-journal.pending"):
-            with self.subTest(name=name):
+        scheduled = self.root / ".merglbot" / "codeql-conflict"
+        for reserved in (directory / name for directory in (self.output, scheduled)
+                         for name in (".report-latest.pending", ".report-journal.pending")):
+            with self.subTest(reserved=reserved):
                 preload.write_text("""
 const fs = require('node:fs');
 const stat = fs.statSync;
 fs.statSync = (path, ...args) => stat(path === RESERVED ? SCOPE_FILE : path, ...args);
 require('node:module').syncBuiltinESMExports();
-""".replace("RESERVED", json.dumps(str(self.output / name))).replace("SCOPE_FILE", json.dumps(str(scope))))
+""".replace("RESERVED", json.dumps(str(reserved))).replace("SCOPE_FILE", json.dumps(str(scope))))
                 refused = self.run_scanner(preload=preload)
                 self.assertEqual((refused.returncode, refused.stdout), (1, ""))
                 self.assertIn("installation_scope_report_alias", refused.stderr)
@@ -1651,6 +1739,26 @@ require('node:module').syncBuiltinESMExports();
                     self.assertEqual(refused.returncode, 1, refused.stderr)
                     self.assertIn("output_must_be_isolated", refused.stderr)
                     self.assertFalse(scheduled.exists())
+        self.assertEqual(self.calls_made(), [])
+
+    def test_canary_refuses_reserved_child_of_scheduled_directory_identity(self):
+        parent = self.root.resolve()
+        scheduled = parent / ".merglbot" / "codeql-conflict"
+        scheduled.mkdir(parents=True)
+        alias = parent / "directory-identity-fixture"
+        alias.mkdir()
+        preload = self.root / "directory-identity.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const stat = fs.statSync;
+fs.statSync = (path, ...args) => stat(path === SCHEDULED ? ALIAS_DIR : path, ...args);
+require('node:module').syncBuiltinESMExports();
+""".replace("SCHEDULED", json.dumps(str(scheduled))).replace("ALIAS_DIR", json.dumps(str(alias))))
+        self.output = alias / "latest.json" / "nested"
+        refused = self.run_scanner(preload=preload)
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("output_must_be_isolated", refused.stderr)
+        self.assertEqual(list(alias.iterdir()), [])
         self.assertEqual(self.calls_made(), [])
 
     def test_canary_refuses_unverifiable_reserved_schedule_entry(self):

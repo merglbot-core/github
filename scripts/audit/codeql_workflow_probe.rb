@@ -2,6 +2,7 @@
 
 # Project only executable workflow structure; never execute the YAML.
 require 'json'
+require 'time'
 require 'yaml'
 
 def statically_disabled?(condition)
@@ -241,15 +242,35 @@ module ReportPublication
     raise 'invalid_history_tail'
   end
 
+  def scan_started_at(value)
+    raise 'invalid_report_timestamp' unless value.is_a?(String)
+
+    Time.iso8601(value)
+  rescue ArgumentError
+    raise 'invalid_report_timestamp'
+  end
+
   def report_history_row(report)
+    raise TypeError, 'invalid_report_shape' unless report.is_a?(Hash)
+
     at = report.fetch('at')
-    raise 'invalid_report_timestamp' unless at.is_a?(String) && !at.empty?
+    scan_started_at(at)
+
+    status = report.fetch('status')
+    swept = report.fetch('repos_swept')
+    active = report.fetch('repos_active')
+    conflicts = report.fetch('conflicts')
+    unswept = report.fetch('unswept')
+    unless status.is_a?(String) && !status.empty? &&
+           [swept, active].all? { |count| count.is_a?(Integer) && count >= 0 } &&
+           conflicts.is_a?(Array) && conflicts.all? { |entry| entry.is_a?(Hash) && entry['repo'].is_a?(String) } &&
+           unswept.is_a?(Array) && unswept.all? { |entry| entry.is_a?(String) }
+      raise TypeError, 'invalid_report_shape'
+    end
 
     {
-      'at' => at, 'status' => report.fetch('status'),
-      'swept' => report.fetch('repos_swept'), 'active' => report.fetch('repos_active'),
-      'conflicts' => report.fetch('conflicts').map { |conflict| conflict.fetch('repo') },
-      'unswept' => report.fetch('unswept').length
+      'at' => at, 'status' => status, 'swept' => swept, 'active' => active,
+      'conflicts' => conflicts.map { |entry| entry.fetch('repo') }, 'unswept' => unswept.length
     }
   end
 
@@ -358,6 +379,10 @@ module ReportPublication
     recover(history)
     old_latest = inode(checked_stat(LATEST))
     baseline = verify_alignment(history)
+    if baseline && scan_started_at(report.fetch('at')) < scan_started_at(baseline.fetch('at'))
+      raise 'stale_report'
+    end
+
     remove_if_present(LATEST_STAGE)
     remove_if_present(JOURNAL_STAGE)
     offset = history.size
