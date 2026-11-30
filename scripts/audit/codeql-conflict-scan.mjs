@@ -203,16 +203,12 @@ function outputDirectory({ create = false } = {}) {
   const target = localPath(isolatedOutput || SCHEDULED_DIR);
   const scheduledPath = localPath(SCHEDULED_DIR);
   if (isolatedOutput) assertIsolatedPath(target, scheduledPath);
-  const scheduledIdentity = isolatedOutput && referencedStat(scheduledPath);
 
   let path = parse(target).root;
   let stat = outputStat(path);
   const parents = [];
   let checkedBeforeCreate = false;
   for (const component of target.slice(path.length).split(sep).filter(Boolean)) {
-    if (sameInode(stat, scheduledIdentity) && REPORT_FILES.includes(component.toLowerCase())) {
-      throw new Error('output_must_be_isolated');
-    }
     const parent = path;
     const edge = { parent, stat, createdChild: false };
     parents.push(edge);
@@ -221,6 +217,12 @@ function outputDirectory({ create = false } = {}) {
       if (!checkedBeforeCreate) {
         checkOutputAcl(parents.map(({ parent }) => parent));
         checkedBeforeCreate = true;
+      }
+      if (!sameInode(outputStat(parent), edge.stat)) throw new Error('report_directory_changed');
+      if (isolatedOutput && (sameInode(edge.stat, referencedStat(scheduledPath))
+          || (component.toLowerCase() === parse(scheduledPath).base.toLowerCase()
+              && sameInode(edge.stat, referencedStat(dirname(scheduledPath)))))) {
+        throw new Error('output_must_be_isolated');
       }
       try {
         mkdirSync(path, { mode: 0o700 });
@@ -236,10 +238,11 @@ function outputDirectory({ create = false } = {}) {
     if ((stat.uid !== 0n && stat.uid !== OUTPUT_UID) || ((stat.mode & 0o022n) && !(stat.mode & 0o1000n))) {
       throw new Error('unsafe_report_ancestor');
     }
+    if (isolatedOutput && sameInode(stat, referencedStat(scheduledPath))) {
+      throw new Error('output_must_be_isolated');
+    }
   }
-  if (isolatedOutput && sameInode(stat, referencedStat(scheduledPath))) {
-    throw new Error('output_must_be_isolated');
-  }
+  if (isolatedOutput) assertReportsDisjoint(path, scheduledPath);
   if (create) {
     const paths = [...parents.map(({ parent }) => parent), path];
     for (const file of [LATEST, HISTORY]) {
@@ -276,12 +279,30 @@ function initialize() {
 }
 
 function assertScopeOutsideReports() {
-  if (!scopeIdentity) return;
+  if (!scopeFile) return;
+  if (!scopeIdentity?.isFile() || !sameInode(scopeIdentity, referencedStat(scopeFile))) {
+    throw new Error('invalid_installation_scope');
+  }
+  const scopePaths = [localPath(resolve(scopeFile)), realpathSync.native(scopeFile)].map(path => path.toLowerCase());
   for (const directory of [SCHEDULED_DIR, isolatedOutput]) {
-    if (REPORT_FILES.some(file => sameInode(scopeIdentity, referencedStat(join(directory, file))))) {
+    const resolvedDirectory = scheduledReference(localPath(directory));
+    if (REPORT_FILES.some(file => {
+      const path = join(directory, file);
+      return scopePaths.includes(localPath(path).toLowerCase())
+        || scopePaths.includes(join(resolvedDirectory, file).toLowerCase())
+        || sameInode(scopeIdentity, referencedStat(path));
+    })) {
       throw new Error('installation_scope_report_alias');
     }
   }
+}
+
+function assertReportsDisjoint(destinationPath, scheduledPath) {
+  const scheduled = REPORT_FILES.map(file => referencedStat(join(scheduledPath, file)));
+  if (REPORT_FILES.some(file => {
+    const local = outputStat(join(destinationPath, file));
+    return scheduled.some(stat => sameInode(local, stat));
+  })) throw new Error('output_must_be_isolated');
 }
 
 function readScopeBytes(file) {
@@ -712,7 +733,8 @@ function publishReport(json) {
   checkReportDescriptor(1, 'stdout');
   checkReportDescriptor(2, 'stderr');
   let offset;
-  const scope = scopeIdentity ? [String(scopeIdentity.dev), String(scopeIdentity.ino)] : [];
+  const scope = scopeFile
+    ? [scopeFile, String(scopeIdentity.dev), String(scopeIdentity.ino), localPath(SCHEDULED_DIR)] : [];
   try {
     offset = execFileSync(ruby, [probeScript, 'publish', destination.path,
       String(destination.stat.dev), String(destination.stat.ino), ...scope], {

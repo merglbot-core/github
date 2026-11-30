@@ -153,12 +153,39 @@ module ReportPublication
     nil
   end
 
-  def assert_scope_disjoint(scope_identity, paths)
-    return unless scope_identity
+  def assert_isolated(isolation, files: REPORT_FILES, opened: [])
+    return unless isolation
 
-    if paths.any? { |path| inode(checked_stat(path)) == scope_identity }
+    scope_path, scope_identity, scheduled = isolation
+    scope = referenced_stat(scope_path)
+    raise 'invalid_installation_scope' unless scope&.file? && inode(scope) == scope_identity
+    raise 'output_must_be_isolated' if inode(File.stat('.')) == inode(referenced_stat(scheduled))
+
+    assert_files_disjoint(scope_identity, scheduled, files, opened)
+  end
+
+  def referenced_stat(path)
+    File.stat(path)
+  rescue Errno::ENOENT
+    nil
+  end
+
+  def assert_files_disjoint(scope_identity, scheduled, files, opened)
+    scheduled_identities = REPORT_FILES.map do |name|
+      begin
+        stat = File.lstat(File.join(scheduled, name))
+        raise 'output_must_be_isolated' if stat.symlink?
+
+        inode(stat)
+      rescue Errno::ENOENT
+        nil
+      end
+    end.compact
+    local_identities = files.map { |name| inode(checked_stat(name)) }.compact + opened.map { |file| inode(file.stat) }
+    if scheduled_identities.include?(scope_identity) || local_identities.include?(scope_identity)
       raise 'installation_scope_report_alias'
     end
+    raise 'output_must_be_isolated' unless (local_identities & scheduled_identities).empty?
   end
 
   def assert_directory(path, expected, include_files: true)
@@ -243,7 +270,9 @@ module ReportPublication
   end
 
   def scan_started_at(value)
-    raise 'invalid_report_timestamp' unless value.is_a?(String)
+    unless value.is_a?(String) && value.match?(/(?:Z|[+-]\d{2}:\d{2})\z/)
+      raise 'invalid_report_timestamp'
+    end
 
     Time.iso8601(value)
   rescue ArgumentError
@@ -373,14 +402,16 @@ module ReportPublication
     sync_directory
   end
 
-  def publish_transaction(history, report, row, path, expected)
+  def publish_transaction(history, report, row, path, expected, isolation)
     raise 'report_history_changed' unless inode(history.stat) == inode(checked_stat(HISTORY))
 
     recover(history)
     old_latest = inode(checked_stat(LATEST))
     baseline = verify_alignment(history)
-    if baseline && scan_started_at(report.fetch('at')) < scan_started_at(baseline.fetch('at'))
-      raise 'stale_report'
+    if baseline
+      committed_at = scan_started_at(baseline.fetch('at'))
+      raise 'future_committed_report_timestamp' if committed_at > Time.now
+      raise 'stale_report' if scan_started_at(report.fetch('at')) < committed_at
     end
 
     remove_if_present(LATEST_STAGE)
@@ -392,6 +423,7 @@ module ReportPublication
       baseline[HISTORY_END_OFFSET] = offset.to_s
       adopted = durable_stage(LATEST_STAGE, JSON.pretty_generate(baseline) + "\n")
       assert_directory(path, expected)
+      assert_isolated(isolation, opened: [history])
       unless inode(checked_stat(HISTORY)) == inode(history.stat) && inode(checked_stat(LATEST)) == old_latest &&
              inode(checked_stat(LATEST_STAGE)) == adopted
         raise 'report_files_changed'
@@ -408,6 +440,7 @@ module ReportPublication
                row: row, history: inode(history.stat),
                old_latest: old_latest, new_latest: new_latest }
     durable_stage(JOURNAL_STAGE, JSON.generate(record))
+    assert_isolated(isolation, opened: [history])
     sync_directory
     File.rename(JOURNAL_STAGE, JOURNAL)
     sync_directory
@@ -417,6 +450,7 @@ module ReportPublication
       history.fsync
       raise 'report_history_changed' unless history.size == end_offset
       assert_directory(path, expected)
+      assert_isolated(isolation, opened: [history])
       unless inode(checked_stat(HISTORY)) == record[:history] && inode(checked_stat(LATEST)) == old_latest &&
              inode(checked_stat(LATEST_STAGE)) == new_latest
         raise 'report_files_changed'
@@ -434,14 +468,17 @@ module ReportPublication
     end_offset
   end
 
-  def publish(report, path, expected, scope_identity: nil)
+  def publish(report, path, expected, isolation: nil)
     row = bounded(JSON.generate(report_history_row(report)) + "\n")
+    raise 'future_report_timestamp' if scan_started_at(report.fetch('at')) > Time.now
+
     # Transaction filenames can disappear while another publisher owns the lock.
     assert_directory(path, expected, include_files: false)
-    assert_scope_disjoint(scope_identity, [LOCK])
+    assert_isolated(isolation, files: [LOCK])
     checked_stat(LOCK)
     File.open(LOCK, File::RDWR | File::CREAT | OPEN_SAFE, 0o600) do |lock|
       raise 'report_lock_changed' unless inode(lock.stat) == inode(checked_stat(LOCK))
+      assert_isolated(isolation, files: [LOCK], opened: [lock])
       assert_safe_acl([File.join(path, LOCK)])
 
       deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
@@ -452,12 +489,14 @@ module ReportPublication
       end
       assert_directory(path, expected)
       raise 'report_lock_changed' unless inode(lock.stat) == inode(checked_stat(LOCK))
-      assert_scope_disjoint(scope_identity, REPORT_FILES)
+      assert_isolated(isolation, opened: [lock])
+      raise 'future_report_timestamp' if scan_started_at(report.fetch('at')) > Time.now
 
       checked_stat(HISTORY)
       File.open(HISTORY, File::RDWR | File::APPEND | File::CREAT | OPEN_SAFE, 0o600) do |history|
         history.binmode
-        publish_transaction(history, report, row, path, expected)
+        assert_isolated(isolation, opened: [lock, history])
+        publish_transaction(history, report, row, path, expected, isolation)
       end
     end
   end
@@ -470,10 +509,11 @@ begin
   elsif mode == 'publish'
     body = ReportPublication.bounded($stdin.read(ReportPublication::MAX_BYTES + 1) || '')
 
-    path, device, ino, scope_device, scope_ino = ARGV
-    scope_identity = [Integer(scope_device), Integer(scope_ino)] if scope_device || scope_ino
-    puts ReportPublication.publish(JSON.parse(body), path, [Integer(device), Integer(ino)],
-                                  scope_identity: scope_identity)
+    raise 'invalid_report_arguments' unless [3, 7].include?(ARGV.length)
+
+    path, device, ino, scope_path, scope_device, scope_ino, scheduled = ARGV
+    isolation = [scope_path, [Integer(scope_device), Integer(scope_ino)], scheduled] if scope_path
+    puts ReportPublication.publish(JSON.parse(body), path, [Integer(device), Integer(ino)], isolation: isolation)
   else
     body = $stdin.read(1_000_001)
     raise 'workflow_too_large' if body.bytesize > 1_000_000

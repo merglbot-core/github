@@ -20,9 +20,11 @@ The ID and name above are synthetic test values. For a real canary, bind the
 approved organization and repository IDs to one installation grant. The caller
 must inject its short-lived installation token as `GH_TOKEN` and specify both
 `--installation-scope <file>` and `--output-dir <isolated-dir>`. The output
-directory must differ from the ordinary scheduled report location, including
-symlink aliases; existing symlinked report files are refused. No token
-value belongs in the scope file or command arguments.
+directory and its report files must be separate from the scheduled reports.
+Directory and file aliases are refused. The scope must already exist as a
+regular file outside the report paths. The scanner rejects a missing or
+dangling scope before creating its output directory. No token value belongs
+in the scope file or command arguments.
 
 Before scanning, the tool refuses a missing `GH_TOKEN`, queries the
 installation-only `/installation/repositories` endpoint, and requires its
@@ -50,6 +52,15 @@ public repository, missing selected repository, wrong installation, permission
 failure, or incomplete scan cannot become a clean result. This mode never calls
 `/user/orgs` or `/orgs/{org}/repos`; `--org` in the legacy mode still uses
 personal-user discovery and is **not** an installation cutover.
+
+Report publication requires a scan start timestamp with an explicit offset or
+`Z`. A stale or future-dated scan exits 1 and does not replace the committed
+report. For `future_report_timestamp`, verify the host clock before running the
+next scan. For `future_committed_report_timestamp`, check the clock first. If
+the committed report is still ahead of a verified clock, preserve the output
+directory and arrange an operator-led recovery from a verified, matching
+`latest.json` and `history.jsonl` backup with publication paused. Restore the
+pair together and verify the tail and recorded offset before resuming.
 
 For this first canary, an ambiguous `403`/`404` from the CodeQL default-setup
 endpoint, or a `404` for the workflow directory, is unswept and nonzero. Those

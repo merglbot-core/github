@@ -26,6 +26,7 @@ class InstallationScopeTest(unittest.TestCase):
         self.bin.mkdir()
         self.calls = self.root / "calls.jsonl"
         self.proof = self.root / "environment-proof.json"
+        self.report_epoch = datetime.now(timezone.utc) - timedelta(hours=1)
         self.report_times = {}
         self.output = self.root / "isolated-output"
         self.scope = self.root / "approved.json"
@@ -292,8 +293,7 @@ else:
 
     def report_time(self, label):
         if label not in self.report_times:
-            epoch = datetime(2026, 11, 30, tzinfo=timezone.utc)
-            self.report_times[label] = (epoch + timedelta(seconds=len(self.report_times))).isoformat()
+            self.report_times[label] = (self.report_epoch + timedelta(seconds=len(self.report_times))).isoformat()
         return self.report_times[label]
 
     def publish_fixture(self, out, label, preload=None):
@@ -311,7 +311,7 @@ else:
         self.assertEqual(initial.returncode, 0, initial.stderr)
         reports = (out / "latest.json", out / "history.jsonl")
         before = [path.read_bytes() for path in reports]
-        for timestamp in ("", None, 12, "invalid timestamp"):
+        for timestamp in ("", None, 12, "invalid timestamp", "2025-01-01T00:00:00"):
             with self.subTest(timestamp=timestamp):
                 invalid = self.publish_at(out, timestamp)
                 self.assertEqual(invalid.returncode, 1, invalid.stderr)
@@ -320,12 +320,38 @@ else:
         following = self.publish_fixture(out, "following")
         self.assertEqual(following.returncode, 0, following.stderr)
 
+    def test_future_scan_is_refused_before_creating_report_files(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        refused = self.publish_at(out, future)
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("future_report_timestamp", refused.stderr)
+        self.assertEqual(list(out.iterdir()), [])
+        following = self.publish_fixture(out, "following")
+        self.assertEqual(following.returncode, 0, following.stderr)
+
+    def test_committed_future_timestamp_has_distinct_diagnostic_without_rewriting_files(self):
+        out = self.root / "publisher"
+        out.mkdir()
+        initial = self.publish_fixture(out, "committed")
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        reports = (out / "latest.json", out / "history.jsonl")
+        for path in reports:
+            original = self.report_time("committed")
+            path.write_bytes(path.read_bytes().replace(original.encode(), ("2999" + original[4:]).encode()))
+        before = [path.read_bytes() for path in reports]
+        refused = self.publish_fixture(out, "following")
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("future_committed_report_timestamp", refused.stderr)
+        self.assertEqual([path.read_bytes() for path in reports], before)
+
     def test_older_scan_cannot_replace_newer_committed_report(self):
         out = self.root / "publisher"
         out.mkdir()
-        newer_start = "2026-11-30T07:20:00Z"
-        older_start = "2026-11-30T08:15:00+01:00"
-        newest_start = "2026-11-30T07:25:00Z"
+        newer_start = self.report_time("newer").replace("+00:00", "Z")
+        older_start = (self.report_epoch - timedelta(minutes=5)).astimezone(timezone(timedelta(hours=1))).isoformat()
+        newest_start = self.report_time("newest").replace("+00:00", "Z")
         committed = self.publish_at(out, newer_start)
         self.assertEqual(committed.returncode, 0, committed.stderr)
         latest, history = out / "latest.json", out / "history.jsonl"
@@ -1255,20 +1281,34 @@ require('node:module').syncBuiltinESMExports();
         self.assertEqual(self.calls_made(), [])
 
     def test_scope_argument_components_are_resolved_by_the_filesystem(self):
-        relative = "scope-fixture/../approved.json"
-        preload = self.root / "scope-resolution.cjs"
-        preload.write_text("""
-const fs = require('node:fs');
-const stat = fs.statSync;
-const open = fs.openSync;
-const scopeArgument = process.cwd() + '/' + RAW_ARGUMENT;
-fs.statSync = (path, ...args) => stat(path === scopeArgument ? SCOPE_FILE : path, ...args);
-fs.openSync = (path, ...args) => open(path === scopeArgument ? SCOPE_FILE : path, ...args);
-require('node:module').syncBuiltinESMExports();
-""".replace("RAW_ARGUMENT", json.dumps(relative)).replace("SCOPE_FILE", json.dumps(str(self.scope.resolve()))))
-        result = self.run_scanner(preload=preload, scope_argument=relative)
+        target = self.root / "target"
+        (target / "child").mkdir(parents=True)
+        approved = target / "approved.json"
+        approved_bytes = self.scope.read_bytes()
+        approved.write_bytes(approved_bytes)
+        decoy = json.loads(approved_bytes)
+        decoy["repositories"][0]["id"] += 1
+        decoy_bytes = json.dumps(decoy).encode()
+        self.scope.write_bytes(decoy_bytes)
+        alias = self.root / "scope-fixture"
+        alias.symlink_to(target / "child", target_is_directory=True)
+        result = self.run_scanner(scope_argument=str(alias / "../approved.json"))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["status"], "OK")
+        self.assertEqual(approved.read_bytes(), approved_bytes)
+        self.assertEqual(self.scope.read_bytes(), decoy_bytes)
+
+    def test_missing_or_dangling_scope_cannot_create_reports(self):
+        missing = self.output / "latest.json"
+        symlink = self.root / "dangling.json"
+        symlink.symlink_to(missing)
+        for scope in (missing, symlink):
+            with self.subTest(scope=scope):
+                refused = self.run_scanner(scope_argument=str(scope))
+                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                self.assertIn("invalid_installation_scope", refused.stderr)
+                self.assertFalse(self.output.exists())
+        self.assertEqual(self.calls_made(), [])
 
     def test_pending_report_paths_must_be_disjoint_from_scope_identity(self):
         self.output = self.output.resolve()
@@ -1720,6 +1760,7 @@ process.stderr.write = (chunk, ...args) => {
 const fs = require('node:fs');
 const realpath = fs.realpathSync;
 fs.realpathSync = (path, ...args) => path === SCHEDULED ? TARGET : realpath(path, ...args);
+fs.realpathSync.native = realpath.native;
 require('node:module').syncBuiltinESMExports();
 """.replace("SCHEDULED", json.dumps(str(scheduled))).replace("TARGET", json.dumps(str(target))))
         refused = self.run_scanner(preload=preload)
@@ -1782,6 +1823,90 @@ require('node:module').syncBuiltinESMExports();
                 self.assertFalse(self.output.exists())
         self.assertEqual(entry.read_text(), "previous")
         self.assertEqual(self.calls_made(), [])
+
+    def test_canary_does_not_create_scheduled_directory_through_parent_identity(self):
+        parent = self.root.resolve()
+        scheduled_parent = parent / ".merglbot"
+        alias = parent / "parent-identity-fixture"
+        alias.mkdir()
+        preload = self.root / "scheduled-parent.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const stat = fs.statSync;
+fs.statSync = (path, ...args) => stat(path === SCHEDULED_PARENT ? ALIAS_DIR : path, ...args);
+require('node:module').syncBuiltinESMExports();
+""".replace("SCHEDULED_PARENT", json.dumps(str(scheduled_parent))).replace("ALIAS_DIR", json.dumps(str(alias))))
+        self.output = alias / "codeql-conflict" / "latest.json" / "nested"
+        refused = self.run_scanner(preload=preload)
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("output_must_be_isolated", refused.stderr)
+        self.assertEqual(list(alias.iterdir()), [])
+        self.assertEqual(self.calls_made(), [])
+
+    def test_canary_rechecks_scheduled_directory_identity_after_mkdir(self):
+        parent = self.root.resolve()
+        scheduled = parent / ".merglbot" / "codeql-conflict"
+        created = parent / "created"
+        preload = self.root / "scheduled-after-mkdir.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const stat = fs.statSync;
+fs.statSync = (path, ...args) => stat(path === SCHEDULED ? CREATED : path, ...args);
+require('node:module').syncBuiltinESMExports();
+""".replace("SCHEDULED", json.dumps(str(scheduled))).replace("CREATED", json.dumps(str(created))))
+        self.output = created / "latest.json" / "nested"
+        refused = self.run_scanner(preload=preload)
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("output_must_be_isolated", refused.stderr)
+        self.assertEqual(list(created.iterdir()), [])
+        self.assertEqual(self.calls_made(), [])
+
+    def test_canary_rejects_equal_file_identities_across_report_directories(self):
+        self.output = self.output.resolve()
+        self.output.mkdir()
+        reserved = self.output / "history.jsonl"
+        reserved.write_text("previous")
+        scheduled = self.root.resolve() / ".merglbot" / "codeql-conflict" / "history.jsonl"
+        preload = self.root / "file-identity.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const stat = fs.statSync;
+fs.statSync = (path, ...args) => stat(path === SCHEDULED ? LOCAL : path, ...args);
+require('node:module').syncBuiltinESMExports();
+""".replace("SCHEDULED", json.dumps(str(scheduled))).replace("LOCAL", json.dumps(str(reserved))))
+        refused = self.run_scanner(preload=preload)
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("output_must_be_isolated", refused.stderr)
+        self.assertEqual(reserved.read_text(), "previous")
+        self.assertEqual(self.calls_made(), [])
+
+    def test_publisher_checks_open_history_identity_before_writing(self):
+        self.output.mkdir()
+        local = self.output / "history.jsonl"
+        local.write_text("")
+        scheduled = self.root.resolve() / ".merglbot" / "codeql-conflict"
+        scheduled.mkdir(parents=True)
+        scheduled_history = scheduled / "history.jsonl"
+        scheduled_history.write_text("previous")
+        preload = self.root / "history-descriptor.rb"
+        preload.write_text("""
+module HistoryDescriptorFixture
+  def open(path, *args, &block)
+    super(path == 'history.jsonl' && args.first & File::APPEND != 0 ? SCHEDULED : path, *args, &block)
+  end
+end
+File.singleton_class.prepend(HistoryDescriptorFixture)
+""".replace("SCHEDULED", json.dumps(str(scheduled_history))))
+        scope = self.scope.stat()
+        args = [*self.publisher_command(self.output, preload), str(self.scope.resolve()),
+                str(scope.st_dev), str(scope.st_ino), str(scheduled)]
+        refused = subprocess.run(args, cwd=self.output, input=self.report_input(self.report_time("first")),
+                                 capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("output_must_be_isolated", refused.stderr)
+        self.assertEqual(scheduled_history.read_text(), "previous")
+        self.assertEqual(local.read_text(), "")
+        self.assertFalse((self.output / ".report-journal").exists())
 
     def test_symlinked_output_file_cannot_replace_scheduled_report(self):
         scheduled = self.root / '.merglbot' / 'codeql-conflict'
