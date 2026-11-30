@@ -54,14 +54,16 @@ failure, or incomplete scan cannot become a clean result. This mode never calls
 `/user/orgs` or `/orgs/{org}/repos`; `--org` in the legacy mode still uses
 personal-user discovery and is **not** an installation cutover.
 
-Report publication requires a scan start timestamp with an explicit offset or
-`Z`. A stale or future-dated scan exits 1 and does not replace the committed
+Report publication requires a valid calendar date and clock time with an
+explicit offset or `Z`. A stale or future-dated scan exits 1 and does not replace the committed
 report. For `future_report_timestamp`, verify the host clock before running the
 next scan. For `future_committed_report_timestamp`, check the clock first. If
 the committed report is still ahead of a verified clock, preserve the output
 directory and arrange an operator-led recovery from a verified, matching
 `latest.json` and `history.jsonl` backup with publication paused. Restore the
 pair together and verify the tail and recorded offset before resuming.
+If recovery reports `report_transaction_unverified`, preserve the journal and
+report files for operator inspection before restarting publication.
 
 For this first canary, an ambiguous `403`/`404` from the CodeQL default-setup
 endpoint, or a `404` for the workflow directory, is unswept and nonzero. Those

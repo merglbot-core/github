@@ -271,11 +271,11 @@ module ReportPublication
   end
 
   def scan_started_at(value)
-    unless value.is_a?(String) && value.match?(/(?:Z|[+-]\d{2}:\d{2})\z/)
-      raise 'invalid_report_timestamp'
-    end
+    raise 'invalid_report_timestamp' unless value.is_a?(String)
 
-    date = /\A(\d{4})-(\d{2})-(\d{2})T/.match(value)
+    date = /\A(\d{4})-(\d{2})-(\d{2})T
+             (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?
+             (?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)\z/x.match(value)
     unless date && Date.valid_date?(*date.captures.map(&:to_i), Date::GREGORIAN)
       raise 'invalid_report_timestamp'
     end
@@ -360,10 +360,17 @@ module ReportPublication
     raise 'report_transaction_unverified'
   end
 
+  def assert_recovery_binding(history, journal)
+    unless inode(history.stat) == inode(checked_stat(HISTORY)) && inode(journal) == inode(checked_stat(JOURNAL))
+      raise 'report_transaction_unverified'
+    end
+  end
+
   def recover(history)
     journal_stat = checked_stat(JOURNAL)
     return unless journal_stat
 
+    assert_recovery_binding(history, journal_stat)
     record = JSON.parse(read_report_file(JOURNAL, journal_stat))
     version = record.fetch('version')
     offset = record.fetch('offset')
@@ -395,7 +402,10 @@ module ReportPublication
       end
       raise 'report_history_changed' if version == 1 && !row.start_with?(appended)
 
-      history.truncate(offset) if size > offset
+      if size > offset
+        assert_recovery_binding(history, journal_stat)
+        history.truncate(offset)
+      end
     elsif latest != record.fetch('new_latest') || appended != row
       raise 'report_transaction_unverified'
     end
@@ -404,6 +414,7 @@ module ReportPublication
     history.fsync
     verify_alignment(history, require_offset: version == 2)
     sync_directory
+    assert_recovery_binding(history, journal_stat)
     File.unlink(JOURNAL)
     sync_directory
   end
@@ -465,7 +476,6 @@ module ReportPublication
       File.rename(LATEST_STAGE, LATEST)
       sync_directory
     rescue StandardError
-      history.flush
       recover(history)
       raise
     end
@@ -501,6 +511,8 @@ module ReportPublication
       checked_stat(HISTORY)
       File.open(HISTORY, File::RDWR | File::APPEND | File::CREAT | OPEN_SAFE, 0o600) do |history|
         history.binmode
+        # Recovery must not flush an append to a descriptor it can no longer verify.
+        history.sync = true
         assert_isolated(isolation, opened: [lock, history])
         publish_transaction(history, report, row, path, expected, isolation)
       end

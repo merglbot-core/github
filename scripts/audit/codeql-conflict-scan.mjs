@@ -285,13 +285,13 @@ function assertScopeOutsideReports() {
   if (!scopeIdentity?.isFile() || !sameInode(scopeIdentity, referencedStat(scopeFile))) {
     throw new Error('invalid_installation_scope');
   }
-  const scopePaths = [localPath(resolve(scopeFile)), realpathSync.native(scopeFile)].map(path => path.toLowerCase());
+  const scopePath = realpathSync.native(scopeFile);
   for (const directory of [SCHEDULED_DIR, isolatedOutput]) {
     const resolvedDirectory = scheduledReference(localPath(directory));
     if (REPORT_FILES.some(file => {
       const path = join(directory, file);
-      return scopePaths.includes(localPath(path).toLowerCase())
-        || scopePaths.includes(join(resolvedDirectory, file).toLowerCase())
+      // Identity also covers case aliases on case-insensitive filesystems.
+      return scopePath === join(resolvedDirectory, file)
         || sameInode(scopeIdentity, referencedStat(path));
     })) {
       throw new Error('installation_scope_report_alias');

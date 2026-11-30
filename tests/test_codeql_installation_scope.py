@@ -312,7 +312,9 @@ else:
         reports = (out / "latest.json", out / "history.jsonl")
         before = [path.read_bytes() for path in reports]
         for timestamp in ("", None, 12, "invalid timestamp", "2025-01-01T00:00:00",
-                          "2025-02-30T12:00:00Z"):
+                          "2025-02-30T12:00:00Z", "2025-01-01T12:00:00+01:99",
+                          "2025-01-01T12:00:00-24:00", "2025-01-01T24:00:00Z",
+                          "2025-01-01T12:60:00Z", "2025-01-01T12:59:60Z"):
             with self.subTest(timestamp=timestamp):
                 invalid = self.publish_at(out, timestamp)
                 self.assertEqual(invalid.returncode, 1, invalid.stderr)
@@ -825,6 +827,38 @@ end)
                           for line in (out / "history.jsonl").read_text().splitlines()],
                          [self.report_time("first"), self.report_time("retried")])
 
+    def test_rollback_preserves_journal_when_open_history_is_detached(self):
+        out = self.root / "detached-history"
+        out.mkdir()
+        initial = self.publish_fixture(out, "committed")
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        latest = out / "latest.json"
+        committed = latest.read_bytes()
+        preload = self.root / "detach-history.rb"
+        preload.write_text("""
+File.prepend(Module.new do
+  def fsync
+    if path == 'history.jsonl' && !@history_detached
+      @history_detached = true
+      File.rename('history.jsonl', 'detached.jsonl')
+      File.write('history.jsonl', "replacement\\n")
+    end
+    super
+  end
+end)
+""")
+        refused = self.publish_fixture(out, "interrupted", preload)
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("report_transaction_unverified", refused.stderr)
+        self.assertEqual(latest.read_bytes(), committed)
+        self.assertEqual((out / "history.jsonl").read_bytes(), b"replacement\n")
+        journal = json.loads((out / ".report-journal").read_bytes())
+        detached = out / "detached.jsonl"
+        stat = detached.stat()
+        self.assertEqual(journal["history"], [stat.st_dev, stat.st_ino])
+        self.assertEqual([json.loads(line)["at"] for line in detached.read_bytes().splitlines()],
+                         [self.report_time("committed"), self.report_time("interrupted")])
+
     def test_recovers_torn_append_only_with_intact_committed_prefix(self):
         out = self.root / "publisher"
         out.mkdir()
@@ -1287,18 +1321,20 @@ require('node:module').syncBuiltinESMExports();
     def test_scope_argument_components_are_resolved_by_the_filesystem(self):
         target = self.root / "target"
         (target / "child").mkdir(parents=True)
-        approved = target / "approved.json"
+        approved = target / "latest.json"
         approved_bytes = self.scope.read_bytes()
         approved.write_bytes(approved_bytes)
         decoy = json.loads(approved_bytes)
         decoy["repositories"][0]["id"] += 1
         decoy_bytes = json.dumps(decoy).encode()
         self.scope.write_bytes(decoy_bytes)
-        alias = self.root / "scope-fixture"
+        self.output.mkdir()
+        alias = self.output / "scope-fixture"
         alias.symlink_to(target / "child", target_is_directory=True)
-        result = self.run_scanner(scope_argument=str(alias / "../approved.json"))
+        result = self.run_scanner(scope_argument=str(alias / "../latest.json"))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["status"], "OK")
+        self.assertEqual(json.loads((self.output / "latest.json").read_bytes())["status"], "OK")
         self.assertEqual(approved.read_bytes(), approved_bytes)
         self.assertEqual(self.scope.read_bytes(), decoy_bytes)
 
