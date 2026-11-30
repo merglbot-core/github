@@ -22,7 +22,8 @@
 
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, chmodSync, rmSync, lstatSync, realpathSync,
-  accessSync, closeSync, constants, fstatSync, fsyncSync, openSync, readSync, statSync, writeSync } from 'node:fs';
+  accessSync, closeSync, constants, fstatSync, fsyncSync, ftruncateSync, openSync,
+  readSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { delimiter, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
@@ -94,8 +95,7 @@ const HOME_DIR = resolve(homedir());
 const SCHEDULED_DIR = join(HOME_DIR, '.merglbot', 'codeql-conflict');
 const LATEST = 'latest.json';
 const HISTORY = 'history.jsonl';
-// Keep these basenames in sync with the Ruby publication helper.
-const REPORT_FILES = [LATEST, HISTORY, '.report.lock', '.report-journal', '.report-journal.pending', '.report-latest.pending'];
+const REPORT_FILES = [LATEST, HISTORY];
 const SCOPE_MAX_BYTES = 65536;
 const OUTPUT_UID = BigInt(process.geteuid());
 
@@ -722,6 +722,22 @@ function failureDiagnostic(error) {
   return `codeql-conflict-scan: ${category}\n`;
 }
 
+function openReport(name, flags) {
+  const expected = outputStat(name);
+  checkReportFile(expected);
+  if (!expected) flags |= constants.O_CREAT | constants.O_EXCL;
+  const fd = openSync(name, flags | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+  try {
+    const actual = fstatSync(fd, { bigint: true });
+    checkReportFile(actual);
+    if (!sameInode(actual, expected ?? outputStat(name))) throw new Error('report_files_changed');
+    return fd;
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
 function publishReport(json) {
   // Relative writes remain bound to this directory even if its name changes.
   process.chdir(destination.path);
@@ -729,23 +745,28 @@ function publishReport(json) {
   assertScopeOutsideReports();
   checkReportDescriptor(1, 'stdout');
   checkReportDescriptor(2, 'stderr');
-  let offset;
-  const scope = scopeFile
-    ? [String(scopeIdentity.dev), String(scopeIdentity.ino), localPath(SCHEDULED_DIR)] : [];
+  checkOutputAcl(REPORT_FILES.filter(file => outputStat(file)));
+  const row = JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept,
+    active: report.repos_active, conflicts: report.conflicts.map(conflict => conflict.repo),
+    unswept: report.unswept.length }) + '\n';
+  const latest = openReport(LATEST, constants.O_WRONLY);
   try {
-    offset = execFileSync(ruby, [probeScript, 'publish', destination.path,
-      String(destination.stat.dev), String(destination.stat.ino), ...scope], {
-      input: json, timeout: 15000, encoding: 'utf8',
-      env: { PATH: rubyPath.join(delimiter) },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-  } catch (error) {
-    const category = String(error.stderr || '').trim();
-    throw new Error(/^[a-z_]+$/.test(category) ? category : 'report_publication_failed');
+    const history = openReport(HISTORY, constants.O_WRONLY | constants.O_APPEND);
+    try {
+      assertDestination();
+      assertScopeOutsideReports();
+      for (const [fd, name] of [[latest, LATEST], [history, HISTORY]]) {
+        if (!sameInode(fstatSync(fd, { bigint: true }), outputStat(name))) throw new Error('report_files_changed');
+      }
+      ftruncateSync(latest, 0);
+      writeFileSync(latest, json);
+      writeFileSync(history, row);
+    } finally {
+      closeSync(history);
+    }
+  } finally {
+    closeSync(latest);
   }
-  offset = offset.trim();
-  if (!/^[1-9][0-9]*$/.test(offset)) throw new Error('report_commit_offset_unverified');
-  return offset;
 }
 
 function writeStream(stream, text) {
@@ -812,7 +833,7 @@ async function run() {
   report.finished_at = new Date().toISOString();
   let stdout = '', stderr = '';
   try {
-    report.history_end_offset = publishReport(JSON.stringify(report));
+    publishReport(JSON.stringify(report, null, 2) + '\n');
     stdout = wantJson ? JSON.stringify(report) + '\n'
       : `codeql-conflict-scan ${report.status}: swept ${report.repos_swept}/${report.repos_active} active repos in ${Object.keys(report.orgs).length} orgs; default-setup=${report.default_setup_configured} advanced=${report.advanced_workflow} conflicts=${report.conflicts.length} unswept=${report.unswept.length} unreadable=${report.unreadable.length}\n`;
   } catch (error) {
