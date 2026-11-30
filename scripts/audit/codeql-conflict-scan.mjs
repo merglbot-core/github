@@ -97,6 +97,7 @@ const LATEST = 'latest.json';
 const HISTORY = 'history.jsonl';
 // Keep these basenames in sync with the Ruby publication helper.
 const REPORT_FILES = [LATEST, HISTORY, '.report.lock', '.report-journal', '.report-journal.pending', '.report-latest.pending'];
+const STABLE_REPORT_FILES = [LATEST, HISTORY, '.report.lock'];
 const SCOPE_MAX_BYTES = 65536;
 const OUTPUT_UID = BigInt(process.geteuid());
 
@@ -259,7 +260,7 @@ function outputDirectory({ create = false } = {}) {
       const full = join(path, file);
       const fileStat = outputStat(full);
       checkReportFile(fileStat);
-      if (fileStat) paths.push(full);
+      if (fileStat && STABLE_REPORT_FILES.includes(file)) paths.push(full);
     }
     checkOutputAcl(paths);
     // Existing names may have been created by an interrupted or concurrent
@@ -704,7 +705,7 @@ function assertDestination() {
   const [latest, history] = stats;
   if (sameInode(latest, history)) throw new Error('report_files_alias');
   checkOutputAcl([...current.directories,
-    ...REPORT_FILES.filter((_, index) => stats[index]).map(file => join(current.path, file))]);
+    ...STABLE_REPORT_FILES.filter(file => outputStat(file)).map(file => join(current.path, file))]);
   return { latest, history };
 }
 
@@ -752,8 +753,12 @@ function publishReport(json) {
     }
   }
   let offset;
+  const revision = scopeSnapshot?.revision;
   const scope = scopeFile
-    ? [String(scopeIdentity.dev), String(scopeIdentity.ino), localPath(SCHEDULED_DIR)] : [];
+    ? [localPath(SCHEDULED_DIR), scopeFile, JSON.stringify({
+      revision: [revision.dev, revision.ino, revision.size, revision.mtimeNs, revision.ctimeNs].map(String),
+      digest: scopeSnapshot.digest,
+    })] : [];
   try {
     offset = execFileSync(ruby, [probeScript, 'publish', destination.path,
       String(destination.stat.dev), String(destination.stat.ino), ...scope], {

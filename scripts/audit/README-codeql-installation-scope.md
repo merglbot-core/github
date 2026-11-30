@@ -29,7 +29,9 @@ in the scope file or command arguments.
 
 The scanner reads at most 64 KiB from the approved scope descriptor. Before
 publishing, it checks the descriptor identity, file metadata and SHA-256
-against the snapshot used for collection. A mismatch aborts publication.
+against the snapshot used for collection. The publisher rechecks that snapshot
+under its lock before changing the reports and before promoting the staged
+report. A mismatch aborts publication.
 A malformed command line exits with status 1 without writing to either stream.
 
 Before scanning, the tool refuses a missing `GH_TOKEN`, queries the
@@ -75,12 +77,15 @@ history boundary. `invalid_history_tail` means the final row could not be
 validated. Pause publication and preserve the files. Before resuming, verify
 the last complete history row and the matching report and offset, or restore a
 verified matching pair while publication is paused.
-Automatic recovery accepts version 2 journals only. If an earlier journal is
-present, leave it intact and verify a matching report pair before resuming.
+Automatic recovery accepts version 2 journals with the staged report length
+and SHA-256. If a journal lacks those fields or uses an older version, leave it
+intact and verify a matching report pair before resuming.
 The publisher checks the open history descriptor before writing, stages the
-replacement report and journals the update. Stdout and stderr must be separate
-from the scope and all scheduled and isolated report files. A stream delivery
-failure returns 1 even if the report pair has already been committed.
+replacement report and verifies its recorded bytes before promotion. Stdout
+and stderr must be separate from the scope and all scheduled and isolated
+report files. Failed stdout delivery returns 1 even after the report pair has
+committed. A closed stderr progress reader alone does not change the scan's
+exit code.
 
 For this first canary, an ambiguous `403`/`404` from the CodeQL default-setup
 endpoint, or a `404` for the workflow directory, is unswept and nonzero. Those

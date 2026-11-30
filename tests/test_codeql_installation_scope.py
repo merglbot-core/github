@@ -1,6 +1,7 @@
 """Offline contract for the CodeQL scanner's installation-only canary mode."""
 
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 import select
@@ -308,6 +309,13 @@ else:
         stat = out.stat()
         return [*args, str(PROBE), "publish", str(out.resolve()), str(stat.st_dev), str(stat.st_ino)]
 
+    def scope_arguments(self, scope, scheduled, digest=None):
+        stat = scope.stat()
+        revision = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+        snapshot = {"revision": list(map(str, revision)),
+                    "digest": digest or hashlib.sha256(scope.read_bytes()).hexdigest()}
+        return [str(scheduled), str(scope), json.dumps(snapshot)]
+
     def report_input(self, at, status="OK"):
         return json.dumps({"at": at, "status": status, "repos_swept": 1, "repos_active": 1,
                            "conflicts": [], "unswept": []})
@@ -324,6 +332,18 @@ else:
         return subprocess.run(self.publisher_command(out, preload), cwd=out, input=self.report_input(at),
                               env={"PATH": os.environ["PATH"]}, capture_output=True, text=True,
                               timeout=10, check=False)
+
+    def test_publisher_rejects_scope_with_mismatched_content_digest(self):
+        self.output.mkdir()
+        scheduled = self.root / "scheduled"
+        args = [*self.publisher_command(self.output),
+                *self.scope_arguments(self.scope, scheduled, digest="0" * 64)]
+        result = subprocess.run(args, cwd=self.output, input=self.report_input(self.report_time("first")),
+                                capture_output=True, text=True, timeout=10, check=False)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("invalid_installation_scope", result.stderr)
+        for name in ("latest.json", "history.jsonl", ".report-journal"):
+            self.assertFalse((self.output / name).exists())
 
     def test_invalid_report_timestamps_leave_committed_files_unchanged(self):
         out = self.root / "publisher"
@@ -565,6 +585,28 @@ end)
         self.assertEqual(self.calls_made(), calls)
         self.assertEqual(latest.read_bytes(), original)
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS extended ACLs")
+    def test_scanner_checks_transient_report_acls_only_in_publisher(self):
+        self.output.mkdir()
+        (self.output / ".report-latest.pending").write_text("orphan stage")
+        trace = self.root / "acl-paths.jsonl"
+        preload = self.root / "acl-paths.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const child = require('node:child_process');
+const exec = child.execFileSync;
+child.execFileSync = (file, args, ...options) => {
+  if (args[1] === 'check-acl') fs.appendFileSync(TRACE, JSON.stringify(args.slice(2)) + '\\n');
+  return exec(file, args, ...options);
+};
+require('node:module').syncBuiltinESMExports();
+""".replace("TRACE", json.dumps(str(trace))))
+        result = self.run_scanner(preload=preload)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        names = {Path(path).name for line in trace.read_text().splitlines() for path in json.loads(line)}
+        self.assertIn(self.output.name, names)
+        self.assertTrue(names.isdisjoint({".report-journal", ".report-journal.pending", ".report-latest.pending"}))
+
     def test_each_new_output_name_is_synced_in_its_parent(self):
         self.output = self.root / "a" / "b" / "c"
         trace = self.root / "sync.txt"
@@ -679,7 +721,7 @@ cp.execFileSync = (file, args, ...options) => {
   if (args[1] === 'publish') {
     if (args[4] !== String(ino)) throw new Error('fixture_inode_rounded');
     fs.writeFileSync('verified-ruby-inode', args[4]);
-    args = [...args.slice(0, 4), String(stat(TARGET, { bigint: true }).ino)];
+    args = [...args.slice(0, 4), String(stat(TARGET, { bigint: true }).ino), ...args.slice(5)];
   }
   return exec(file, args, ...options);
 };
@@ -719,7 +761,8 @@ end.enable
         self.assertEqual([path.read_bytes() for path in published], before)
         self.assertFalse((out / ".report-journal").exists())
         self.assertFalse((out / ".report-latest.pending").exists())
-        self.assertEqual(self.publish_fixture(out, "next", preload).returncode, 0)
+        following = self.publish_fixture(out, "next", preload)
+        self.assertEqual(following.returncode, 0, following.stderr)
 
     def test_scheduled_diagnostics_only_emit_bounded_categories(self):
         latest = self.root / ".merglbot/codeql-conflict/latest.json"
@@ -951,6 +994,8 @@ end)
             ("unterminated_row", False, "invalid_report_journal"),
             ("different_stage", False, "report_transaction_unverified"),
             ("wrong_stage_offset", False, "report_transaction_unverified"),
+            ("wrong_stage_digest", False, "report_transaction_unverified"),
+            ("wrong_committed_digest", True, "report_transaction_unverified"),
             ("different_latest", True, "report_transaction_unverified"),
             ("unexpected_committed_stage", True, "report_transaction_unverified"),
             ("different_append", True, "report_transaction_unverified"),
@@ -999,6 +1044,11 @@ end)
                     report = json.loads(stage.read_bytes())
                     report["history_end_offset"] = "0"
                     stage.write_text(json.dumps(report))
+                elif case in ("wrong_stage_digest", "wrong_committed_digest"):
+                    report_file = latest if committed else stage
+                    self.assertEqual(record["latest_sha256"], hashlib.sha256(report_file.read_bytes()).hexdigest())
+                    self.assertEqual(record["latest_size"], report_file.stat().st_size)
+                    record["latest_sha256"] = "0" * 64
                 elif case == "different_latest":
                     stat = replacement.stat()
                     for key in ("old_latest", "new_latest"):
@@ -2738,9 +2788,8 @@ module HistoryDescriptorFixture
 end
 File.singleton_class.prepend(HistoryDescriptorFixture)
 """.replace("SCHEDULED", json.dumps(str(scheduled_history))))
-        scope = self.scope.stat()
         args = [*self.publisher_command(self.output, preload),
-                str(scope.st_dev), str(scope.st_ino), str(scheduled)]
+                *self.scope_arguments(self.scope, scheduled)]
         refused = subprocess.run(args, cwd=self.output, input=self.report_input(self.report_time("first")),
                                  capture_output=True, text=True, timeout=10, check=False)
         self.assertEqual((refused.returncode, refused.stdout), (1, ""))
@@ -2758,8 +2807,7 @@ File.singleton_class.prepend(HistoryDescriptorFixture)
                 scheduled.mkdir()
                 scope = (out if location == "local" else scheduled) / "history.jsonl"
                 scope.write_bytes(b"untouched")
-                stat = scope.stat()
-                args = [*self.publisher_command(out), str(stat.st_dev), str(stat.st_ino), str(scheduled)]
+                args = [*self.publisher_command(out), *self.scope_arguments(scope, scheduled)]
                 refused = subprocess.run(args, cwd=out, input=self.report_input(self.report_time("first")),
                                          capture_output=True, text=True, timeout=10, check=False)
                 self.assertEqual((refused.returncode, refused.stdout), (1, ""))
