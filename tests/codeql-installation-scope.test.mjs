@@ -83,6 +83,25 @@ test('ambiguous or unsupported approval documents are rejected', t => {
   }
 });
 
+test('malformed JSON is rejected before the scope token scan', t => {
+  const truncated = '{"organization":"' + 'a'.repeat(60 * 1024);
+  const valid = JSON.stringify(approved);
+  const { path } = scopeFixture(t, truncated);
+  const matchAll = String.prototype.matchAll;
+  const scanned = [];
+  t.mock.method(String.prototype, 'matchAll', function (pattern) {
+    const text = String(this);
+    if (text === truncated || text === valid) scanned.push(text);
+    return matchAll.call(this, pattern);
+  });
+  assert.throws(() => readApprovedScope(path), { message: 'invalid_installation_scope' });
+  assert.deepEqual(scanned, []);
+
+  writeFileSync(path, valid);
+  assert.deepEqual(readApprovedScope(path).document, approved);
+  assert.deepEqual(scanned, [valid]);
+});
+
 test('duplicate JSON members are rejected, including escaped spellings', t => {
   const { path } = scopeFixture(t);
   const prefix = '{"version":1,"organization":"example-audit",';
@@ -96,6 +115,29 @@ test('duplicate JSON members are rejected, including escaped spellings', t => {
   writeFileSync(path, '{\n "repositories": [{"name": "one", "i\\u0064": 21}],\n'
     + '"organization": "example-audit", "version": 1\n}');
   assert.deepEqual(readApprovedScope(path).document, { ...approved, repositories: [approved.repositories[0]] });
+});
+
+test('scope IDs and version require exact positive integer tokens', t => {
+  const { path } = scopeFixture(t);
+  const rawScope = (version, id) => '{"organization":"example-audit","version":' + version
+    + ',"repositories":[{"name":"repo2e1","id":' + id + '}]}';
+  for (const [version, id] of [
+    ['1', '21.0000000000000001'],
+    ['1.00000000000000001', '21'],
+    ['1', '21.0'],
+    ['1', '2.1e1'],
+    ['1e0', '21'],
+    ['1', '-21'],
+    ['1', '0'],
+    ['1', '9007199254740992'],
+  ]) {
+    writeFileSync(path, rawScope(version, id));
+    assert.throws(() => readApprovedScope(path), { message: 'invalid_installation_scope' });
+  }
+  writeFileSync(path, rawScope('1', '9007199254740991'));
+  const { document } = readApprovedScope(path);
+  assert.equal(document.version, 1);
+  assert.deepEqual(document.repositories, [{ id: Number.MAX_SAFE_INTEGER, name: 'repo2e1' }]);
 });
 
 test('all pages match before archived and disabled repositories are excluded', t => {

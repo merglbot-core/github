@@ -55,11 +55,12 @@ function readSnapshot(path, approved) {
   }
 }
 
-function rejectDuplicateMembers(text) {
-  // JSON.parse has already validated syntax. Consume entire strings so quotes,
-  // colons and braces inside a string cannot be interpreted as structural tokens.
+function validateScopeTokens(text) {
+  // Inspect the original tokens for duplicate keys and rounded numbers after
+  // JSON.parse has checked the grammar. Consume entire strings, including escapes.
+  const tokens = /("(?:[^"\\]|\\.)*")([ \t\r\n]*:)?|(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)|[{}]/g;
   const objects = [];
-  for (const [token, string, colon] of text.matchAll(/("(?:[^"\\]|\\.)*")([ \t\r\n]*:)?|[{}]/g)) {
+  for (const [token, string, colon, number] of text.matchAll(tokens)) {
     if (token === '{') {
       objects.push(new Set());
     } else if (token === '}') {
@@ -67,8 +68,10 @@ function rejectDuplicateMembers(text) {
     } else if (colon) {
       const members = objects.at(-1);
       const name = JSON.parse(string);
-      if (members.has(name)) throw new Error('invalid_installation_scope');
+      if (!members || members.has(name)) throw new Error('invalid_installation_scope');
       members.add(name);
+    } else if (number !== undefined && !/^(?:0|[1-9][0-9]*)$/.test(number)) {
+      throw new Error('invalid_installation_scope');
     }
   }
 }
@@ -78,7 +81,7 @@ function parseScope(bytes) {
   try {
     const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     document = JSON.parse(text);
-    rejectDuplicateMembers(text);
+    validateScopeTokens(text);
   } catch {
     throw new Error('invalid_installation_scope');
   }
