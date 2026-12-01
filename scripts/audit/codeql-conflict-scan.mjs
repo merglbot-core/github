@@ -21,8 +21,10 @@
 // Installation canary: --installation-scope <approved.json> --output-dir <isolated-dir>
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, appendFileSync, readFileSync,
-  mkdtempSync, chmodSync, rmSync, existsSync, lstatSync, realpathSync, fstatSync, writeSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, writeFileSync, appendFileSync, mkdtempSync, chmodSync, rmSync, existsSync,
+  lstatSync, realpathSync, fstatSync, writeSync, openSync, readSync, closeSync,
+  constants, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve, dirname, basename } from 'node:path';
 
@@ -41,32 +43,30 @@ const ANALYZE_ACTION = /^github\/codeql-action\/analyze@/i;
 const INIT_ACTION = /^github\/codeql-action\/init@/i;
 const REPOSITORY_NAME = /^[A-Za-z0-9_.-]{1,100}$/;
 
-const args = process.argv.slice(2);
-const wantJson = args.includes('--json');
-const quiet = args.includes('--quiet');
-const onlyOrgs = [];
-let scopeFile, isolatedOutput;
-for (let i = 0; i < args.length; i++) {
-  const arg = args[i];
-  if (arg === '--json' || arg === '--quiet') continue;
-  if (!['--org', '--installation-scope', '--output-dir'].includes(arg)
-      || !args[i + 1] || args[i + 1].startsWith('--')) {
-    throw new Error('invalid_arguments');
+function parseArguments(args) {
+  const onlyOrgs = [];
+  let scopeFile, isolatedOutput;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--json' || arg === '--quiet') continue;
+    if (!['--org', '--installation-scope', '--output-dir'].includes(arg)
+        || !args[i + 1] || args[i + 1].startsWith('--')) return null;
+    const value = args[++i];
+    if (arg === '--org') onlyOrgs.push(value.toLowerCase());
+    if (arg === '--installation-scope') {
+      if (scopeFile) return null;
+      scopeFile = value;
+    }
+    if (arg === '--output-dir') {
+      if (isolatedOutput) return null;
+      isolatedOutput = value;
+    }
   }
-  const value = args[++i];
-  if (arg === '--org') onlyOrgs.push(value.toLowerCase());
-  if (arg === '--installation-scope') {
-    if (scopeFile) throw new Error('invalid_arguments');
-    scopeFile = value;
-  }
-  if (arg === '--output-dir') {
-    if (isolatedOutput) throw new Error('invalid_arguments');
-    isolatedOutput = value;
-  }
+  if (Boolean(scopeFile) !== Boolean(isolatedOutput) || scopeFile && onlyOrgs.length) return null;
+  return { onlyOrgs, scopeFile, isolatedOutput, wantJson: args.includes('--json'), quiet: args.includes('--quiet') };
 }
-if (Boolean(scopeFile) !== Boolean(isolatedOutput) || scopeFile && onlyOrgs.length) {
-  throw new Error('invalid_arguments');
-}
+const options = parseArguments(process.argv.slice(2));
+const { onlyOrgs, scopeFile, isolatedOutput, wantJson, quiet } = options ?? {};
 const SCHEDULED_DIR = join(homedir(), '.merglbot', 'codeql-conflict');
 const OUT_DIR = isolatedOutput ? resolve(isolatedOutput) : SCHEDULED_DIR;
 function canonicalDestination(path) {
@@ -93,18 +93,77 @@ function validateOutputIsolation() {
     }
   }
 }
-validateOutputIsolation();
 const LATEST = join(OUT_DIR, 'latest.json');
 const HISTORY = join(OUT_DIR, 'history.jsonl');
-const isolatedGhConfig = scopeFile ? mkdtempSync(join(tmpdir(), 'merglbot-codeql-gh-')) : null;
-if (isolatedGhConfig) {
-  chmodSync(isolatedGhConfig, 0o700);
-  process.on('exit', () => rmSync(isolatedGhConfig, { recursive: true, force: true }));
+const SCOPE_MAX_BYTES = 65536;
+let scopeIdentity, scopeSnapshot, isolatedGhConfig = null;
+
+function fileIdentity(path) {
+  return statSync(path, { bigint: true, throwIfNoEntry: false });
 }
 
-function readInstallationScope(file) {
-  const raw = readFileSync(file);
-  if (raw.length > 65536) throw new Error('invalid_installation_scope');
+function sameInode(a, b) {
+  return a && b && a.dev === b.dev && a.ino === b.ino;
+}
+
+function sameScopeRevision(a, b) {
+  return sameInode(a, b) && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+function assertScopeOutsideReports() {
+  if (!scopeFile) return;
+  if (!scopeIdentity?.isFile() || !sameInode(scopeIdentity, fileIdentity(scopeFile))) {
+    throw new Error('invalid_installation_scope');
+  }
+  const reports = [LATEST, HISTORY, join(SCHEDULED_DIR, 'latest.json'), join(SCHEDULED_DIR, 'history.jsonl')];
+  if (reports.some(path => sameInode(scopeIdentity, fileIdentity(path)))) {
+    throw new Error('installation_scope_report_alias');
+  }
+}
+
+function checkScopeStream(fd, name) {
+  if (!scopeFile) return;
+  const stream = fstatSync(fd, { bigint: true });
+  if (sameInode(stream, scopeIdentity) || sameInode(stream, fileIdentity(scopeFile))) {
+    throw new Error(`installation_scope_${name}_alias`);
+  }
+}
+
+function scopeStderrAllowed() {
+  try {
+    checkScopeStream(2, 'stderr');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readScopeSnapshot() {
+  const fd = openSync(scopeFile, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || !sameInode(opened, scopeIdentity)) throw new Error('invalid_installation_scope');
+
+    const bytes = Buffer.alloc(SCOPE_MAX_BYTES + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const count = readSync(fd, bytes, length, bytes.length - length, null);
+      if (count === 0) break;
+      length += count;
+    }
+    const afterRead = fstatSync(fd, { bigint: true });
+    if (length > SCOPE_MAX_BYTES || BigInt(length) !== opened.size
+        || !sameScopeRevision(opened, afterRead) || !sameScopeRevision(afterRead, fileIdentity(scopeFile))) {
+      throw new Error('invalid_installation_scope');
+    }
+    const content = bytes.subarray(0, length);
+    return { bytes: content, revision: afterRead, digest: createHash('sha256').update(content).digest('hex') };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function parseInstallationScope(raw) {
   const scope = JSON.parse(raw);
   if (!scope || typeof scope !== 'object' || Array.isArray(scope)
       || Object.keys(scope).sort().join(',') !== 'organization,repositories,version'
@@ -248,7 +307,7 @@ function ghJson(path, { paginate = false } = {}) {
   if (paginate) return parsed.flat();
   return parsed;
 }
-function log(msg) { if (!quiet) process.stderr.write(msg + '\n'); }
+function log(msg) { if (!quiet && scopeStderrAllowed()) process.stderr.write(msg + '\n'); }
 function safeFailure(error) {
   if (!scopeFile) return String(error.stderr || error.message || error).split('\n')[0];
   const detail = String(error.stderr || error.message || error);
@@ -291,7 +350,7 @@ function collect() {
   let orgs, scopedRepositories;
   if (scopeFile) {
     try {
-      const scope = readInstallationScope(scopeFile);
+      const scope = parseInstallationScope(scopeSnapshot.bytes);
       scopedRepositories = installationRepositories(scope);
       orgs = [scope.organization];
     } catch (error) {
@@ -472,11 +531,18 @@ function publishReport() {
 
 function writeStream(stream, text) {
   if (stream.destroyed) return Promise.resolve(text.length === 0);
-  return new Promise(resolve => stream.write(text, error => resolve(!error)));
+  return new Promise(resolve => {
+    try {
+      stream.write(text, error => resolve(!error));
+    } catch {
+      resolve(false);
+    }
+  });
 }
 
 function writeStdout(text) {
   try {
+    checkScopeStream(1, 'stdout');
     if (!fstatSync(1).isFile()) return writeStream(process.stdout, text);
 
     // Node's synchronous stdout stream does not expose short file writes.
@@ -493,29 +559,81 @@ function writeStdout(text) {
   }
 }
 
-async function deliverOutput(text) {
+async function deliverOutput(text, diagnostic = '') {
   // A reader that stops consuming a pipe must not keep the completed scan alive.
   const deadline = setTimeout(() => process.exit(1), 4000);
   try {
-    const [delivered] = await Promise.all([writeStdout(text), writeStream(process.stderr, '')]);
+    const [delivered] = await Promise.all([
+      text === null || writeStdout(text),
+      writeStream(process.stderr, diagnostic),
+    ]);
     if (!delivered) process.exitCode = 1;
   } finally {
     clearTimeout(deadline);
   }
 }
 
-try {
-  process.exitCode = collect();
-} catch {
-  report.status = report.conflicts.length ? 'CONFLICT_PARTIAL' : 'ERROR';
-  const incomplete = new Set(report.unswept);
-  for (const [scope, orgRow] of pendingScopes) {
-    if (incomplete.has(scope)) continue;
-    incomplete.add(scope);
-    if (orgRow) orgRow.unswept++;
-  }
-  report.unswept = [...incomplete];
-  report.errors.push('collection stopped before all repositories could be verified');
+function failScan(error, fallback = 'scan_preflight_failed') {
   process.exitCode = 1;
+  // When stderr cannot be used safely, even queued progress must not delay exit.
+  if (!scopeStderrAllowed()) process.exit(1);
+  const category = error instanceof Error && /^[a-z_]+$/.test(error.message) ? error.message : fallback;
+  return deliverOutput(null, `codeql-conflict-scan: ${category}\n`);
 }
-await deliverOutput(publishReport());
+
+async function run() {
+  try {
+    if (scopeFile) {
+      scopeIdentity = fileIdentity(scopeFile);
+      checkScopeStream(1, 'stdout');
+      checkScopeStream(2, 'stderr');
+      assertScopeOutsideReports();
+      scopeSnapshot = readScopeSnapshot();
+      isolatedGhConfig = mkdtempSync(join(tmpdir(), 'merglbot-codeql-gh-'));
+      chmodSync(isolatedGhConfig, 0o700);
+      process.on('exit', () => rmSync(isolatedGhConfig, { recursive: true, force: true }));
+    }
+    validateOutputIsolation();
+  } catch (error) {
+    return failScan(error);
+  }
+
+  try {
+    process.exitCode = collect();
+  } catch {
+    report.status = report.conflicts.length ? 'CONFLICT_PARTIAL' : 'ERROR';
+    const incomplete = new Set(report.unswept);
+    for (const [scope, orgRow] of pendingScopes) {
+      if (incomplete.has(scope)) continue;
+      incomplete.add(scope);
+      if (orgRow) orgRow.unswept++;
+    }
+    report.unswept = [...incomplete];
+    report.errors.push('collection stopped before all repositories could be verified');
+    process.exitCode = 1;
+  }
+  try {
+    assertScopeOutsideReports();
+    if (scopeSnapshot) {
+      const current = readScopeSnapshot();
+      if (!sameScopeRevision(scopeSnapshot.revision, current.revision) || scopeSnapshot.digest !== current.digest) {
+        throw new Error('invalid_installation_scope');
+      }
+    }
+    checkScopeStream(1, 'stdout');
+    checkScopeStream(2, 'stderr');
+  } catch (error) {
+    return failScan(error);
+  }
+  let summary;
+  try {
+    summary = publishReport();
+  } catch (error) {
+    return failScan(error, 'report_publication_failed');
+  }
+  await deliverOutput(summary);
+}
+
+// With malformed arguments the scope path is not authoritative, so neither stream is safe to write.
+if (options) await run();
+else process.exitCode = 1;

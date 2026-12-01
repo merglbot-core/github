@@ -42,6 +42,15 @@ Path(os.environ['GH_PROOF']).write_text(json.dumps({
 path = args[1]
 mode = os.environ.get('GH_FIXTURE_MODE')
 if path.startswith('installation/repositories?'):
+    if mode in ('scope_edited', 'scope_grown'):
+        scope = Path(os.environ['GH_SCOPE_FIXTURE'])
+        before = scope.read_bytes()
+        scope.write_bytes(before.replace(b'example', b'changed') if mode == 'scope_edited'
+                          else before.ljust(65537, b' '))
+    if mode == 'scope_refreshed':
+        scope = Path(os.environ['GH_SCOPE_FIXTURE'])
+        version = scope.stat()
+        os.utime(scope, ns=(version.st_atime_ns, version.st_mtime_ns + 1_000_000_000))
     repo_id = 18 if mode == 'mismatch' else 17
     repos = [{'id': repo_id, 'name': 'example', 'full_name': 'merglbot-core/example',
               'archived': False, 'disabled': False}]
@@ -185,7 +194,7 @@ else:
         gh.chmod(0o755)
 
     def run_scanner(self, *, token=True, fixture_mode=None, org="merglbot-core", large_report=False,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, quiet=True, json_report=True, preload=None):
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, quiet=True, json_report=True, preload=None, scope_argument=None):
         scope = json.loads(self.scope.read_text())
         scope["organization"] = org
         if fixture_mode in ("partial", "partial_conflict", "malformed_second"):
@@ -194,7 +203,7 @@ else:
         env = os.environ.copy()
         env.update({"HOME": str(self.root), "PATH": f"{self.bin}:{env['PATH']}",
                     "GH_CALLS": str(self.calls), "GH_PROOF": str(self.proof),
-                    "GITHUB_TOKEN": "fixture-only"})
+                    "GH_SCOPE_FIXTURE": str(self.scope), "GITHUB_TOKEN": "fixture-only"})
         env.pop("GH_HOST", None)
         if token:
             env["GH_TOKEN"] = "fixture-only"
@@ -206,12 +215,231 @@ else:
         args = ["node"]
         if preload is not None:
             args.extend(["--require", str(preload)])
-        args.extend([str(SCRIPT), "--installation-scope", str(self.scope), "--output-dir", str(self.output)])
+        args.extend([str(SCRIPT), "--installation-scope", scope_argument or str(self.scope), "--output-dir", str(self.output)])
         if json_report:
             args.append("--json")
         if quiet:
             args.append("--quiet")
         return subprocess.run(args, env=env, stdout=stdout, stderr=stderr, text=True, timeout=15, check=False)
+
+    def test_scope_content_must_still_match_after_collection(self):
+        for mode in ("scope_edited", "scope_grown"):
+            with self.subTest(mode=mode):
+                self.scope.write_text(json.dumps({
+                    "version": 1, "organization": "merglbot-core",
+                    "repositories": [{"id": 17, "name": "example"}],
+                }))
+                before = self.scope.stat()
+                calls_before = len(self.calls_made())
+                result = self.run_scanner(fixture_mode=mode)
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertIn("invalid_installation_scope", result.stderr)
+                self.assertFalse(self.output.exists())
+                self.assertGreater(len(self.calls_made()), calls_before)
+                after = self.scope.stat()
+                self.assertEqual(after.st_ino, before.st_ino)
+                self.assertEqual(after.st_size, before.st_size if mode == "scope_edited" else 65537)
+
+    def test_malformed_arguments_fail_before_writing_to_streams(self):
+        for args in (["--installation-scope", str(self.scope)], ["--unknown"]):
+            with self.subTest(args=args):
+                env = dict(os.environ, HOME=str(self.root), PATH=f"{self.bin}:{os.environ['PATH']}",
+                           GH_CALLS=str(self.calls))
+                result = subprocess.run(["node", str(SCRIPT), *args], env=env,
+                                        capture_output=True, text=True, timeout=8, check=False)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", ""))
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.calls_made(), [])
+
+    def test_scope_revision_must_match_even_when_bytes_match(self):
+        before = self.scope.read_bytes()
+        result = self.run_scanner(fixture_mode="scope_refreshed")
+        self.assertEqual(self.scope.read_bytes(), before)
+        self.assertGreater(len(self.calls_made()), 0)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("invalid_installation_scope", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_preflight_diagnostic_uses_bounded_output_delivery(self):
+        preload = self.root / "backpressured-diagnostic.cjs"
+        observed = self.root / "diagnostic-attempted"
+        preload.write_text("""
+const fs = require('node:fs');
+const write = process.stderr.write.bind(process.stderr);
+process.stderr.write = (chunk, ...args) => {
+  if (!String(chunk).startsWith('codeql-conflict-scan:')) return write(chunk, ...args);
+  fs.writeFileSync(FIXTURE, 'attempted');
+  // Keep the event loop alive while simulating a diagnostic that never drains.
+  setTimeout(() => process.exit(42), 6000);
+  return false;
+};
+""".replace("FIXTURE", json.dumps(str(observed))))
+        result = self.run_scanner(preload=preload, scope_argument=str(self.root / "absent.json"))
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertEqual(observed.read_text(), "attempted")
+        self.assertEqual(self.calls_made(), [])
+        self.assertFalse(self.output.exists())
+
+    def test_publication_io_failure_uses_bounded_diagnostic_delivery(self):
+        preload = self.root / "report-directory-unavailable.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const mkdir = fs.mkdirSync;
+fs.mkdirSync = (path, ...args) => {
+  if (path === DESTINATION) throw new Error('report directory unavailable');
+  return mkdir(path, ...args);
+};
+require('node:module').syncBuiltinESMExports();
+""".replace("DESTINATION", json.dumps(str(self.output))))
+        result = self.run_scanner(preload=preload)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertEqual(result.stderr, "codeql-conflict-scan: report_publication_failed\n")
+        self.assertGreater(len(self.calls_made()), 0)
+        self.assertFalse(self.output.exists())
+
+    def test_scope_argument_components_are_resolved_by_the_filesystem(self):
+        target = self.root / "target"
+        (target / "child").mkdir(parents=True)
+        approved = target / "latest.json"
+        approved_bytes = self.scope.read_bytes()
+        approved.write_bytes(approved_bytes)
+        decoy = json.loads(approved_bytes)
+        decoy["repositories"][0]["id"] += 1
+        decoy_bytes = json.dumps(decoy).encode()
+        self.scope.write_bytes(decoy_bytes)
+        self.output.mkdir()
+        alias = self.output / "scope-fixture"
+        alias.symlink_to(target / "child", target_is_directory=True)
+        result = self.run_scanner(scope_argument=str(alias / "../latest.json"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "OK")
+        self.assertEqual(json.loads((self.output / "latest.json").read_bytes())["status"], "OK")
+        self.assertEqual(approved.read_bytes(), approved_bytes)
+        self.assertEqual(self.scope.read_bytes(), decoy_bytes)
+
+
+    def test_missing_or_dangling_scope_cannot_create_reports(self):
+        missing = self.output / "latest.json"
+        symlink = self.root / "dangling.json"
+        symlink.symlink_to(missing)
+        for scope in (missing, symlink):
+            with self.subTest(scope=scope):
+                refused = self.run_scanner(scope_argument=str(scope))
+                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                self.assertIn("invalid_installation_scope", refused.stderr)
+                self.assertFalse(self.output.exists())
+        self.assertEqual(self.calls_made(), [])
+
+
+    def test_scope_descriptor_must_match_validated_identity(self):
+        substitute = self.root / "substitute.json"
+        substitute.write_bytes(self.scope.read_bytes())
+        preload = self.root / "substitute-scope.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const open = fs.openSync;
+fs.openSync = (path, ...args) => open(path === APPROVED ? SUBSTITUTE : path, ...args);
+require('node:module').syncBuiltinESMExports();
+""".replace("APPROVED", json.dumps(str(self.scope))).replace("SUBSTITUTE", json.dumps(str(substitute))))
+        refused = self.run_scanner(preload=preload)
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("invalid_installation_scope", refused.stderr)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.calls_made(), [])
+
+    def test_scope_cannot_share_identity_with_a_report(self):
+        for report in (self.output / "latest.json", self.root / ".merglbot/codeql-conflict/history.jsonl"):
+            with self.subTest(report=report):
+                report.parent.mkdir(parents=True, exist_ok=True)
+                os.link(self.scope, report)
+                before = report.read_bytes()
+                refused = self.run_scanner()
+                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                self.assertIn("installation_scope_report_alias", refused.stderr)
+                self.assertEqual(report.read_bytes(), before)
+                report.unlink()
+        self.assertEqual(self.calls_made(), [])
+
+    def test_scope_read_is_bounded_before_collection(self):
+        oversized = self.root / "oversized.json"
+        oversized.write_bytes(self.scope.read_bytes().ljust(65537, b" "))
+        refused = self.run_scanner(scope_argument=str(oversized))
+        self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+        self.assertIn("invalid_installation_scope", refused.stderr)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.calls_made(), [])
+
+
+    def test_output_streams_must_be_disjoint_from_scope_identity(self):
+        scope = self.scope.resolve()
+        before = scope.read_bytes()
+        preload = self.root / "scope-stream-identity.cjs"
+        for fd in (1, 2):
+            with self.subTest(descriptor=fd):
+                preload.write_text("""
+const fs = require('node:fs');
+const fstat = fs.fstatSync;
+fs.fstatSync = (fd, options) => fd === DESCRIPTOR ? fs.statSync(SCOPE_FILE, options) : fstat(fd, options);
+require('node:module').syncBuiltinESMExports();
+""".replace("DESCRIPTOR", str(fd)).replace("SCOPE_FILE", json.dumps(str(scope))))
+                refused = self.run_scanner(preload=preload, quiet=False)
+                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                if fd == 1:
+                    self.assertIn("installation_scope_stdout_alias", refused.stderr)
+                else:
+                    self.assertEqual(refused.stderr, "")
+                self.assertEqual(scope.read_bytes(), before)
+                self.assertFalse(self.output.exists())
+        self.assertEqual(self.calls_made(), [])
+
+    def test_scope_alias_is_rechecked_at_report_publication_and_stdout_delivery(self):
+        for phase in ("report", "stdout"):
+            with self.subTest(phase=phase):
+                self.output = self.root / phase
+                latest = self.output / "latest.json"
+                history = self.output / "history.jsonl"
+                before = json.loads(self.scope.read_bytes())
+                calls_before = len(self.calls_made())
+                preload = self.root / f"scope-alias-{phase}.cjs"
+                preload.write_text("""
+const fs = require('node:fs');
+const child = require('node:child_process');
+const stat = fs.statSync;
+const fstat = fs.fstatSync;
+const append = fs.appendFileSync;
+const exec = child.execFileSync;
+const { phase, scope, latest, history } = FIXTURE;
+let collecting = false;
+let published = false;
+child.execFileSync = (file, args, options) => {
+  const result = exec(file, args, options);
+  if (file === 'gh' && args[1].startsWith('installation/repositories?')) collecting = true;
+  return result;
+};
+fs.appendFileSync = (path, ...args) => {
+  append(path, ...args);
+  if (path === history) published = true;
+};
+fs.statSync = (path, ...args) => {
+  // Present a late alias while keeping the actual fixture files separate.
+  if (phase === 'report' && collecting && path === latest) return stat(scope, ...args);
+  if (phase === 'stdout' && published && path === scope) return fstat(1, ...args);
+  return stat(path, ...args);
+};
+require('node:module').syncBuiltinESMExports();
+""".replace("FIXTURE", json.dumps({"phase": phase, "scope": str(self.scope),
+                                   "latest": str(latest), "history": str(history)})))
+                refused = self.run_scanner(preload=preload)
+                self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+                self.assertGreater(len(self.calls_made()), calls_before)
+                self.assertEqual(json.loads(self.scope.read_bytes()), before)
+                if phase == "report":
+                    self.assertIn("installation_scope_report_alias", refused.stderr)
+                    self.assertFalse(self.output.exists())
+                else:
+                    self.assertEqual(json.loads(latest.read_bytes())["status"], "OK")
+                    self.assertEqual(len(history.read_bytes().splitlines()), 1)
+
 
     def test_piped_conflict_json_matches_durable_report(self):
         result = self.run_scanner(fixture_mode="real_conflict", large_report=True)
