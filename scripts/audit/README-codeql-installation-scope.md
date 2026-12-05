@@ -33,8 +33,12 @@ the operator's saved `gh` login.
 Workflow inspection requires Ruby with its standard YAML/Psych library on the
 scheduled host. Keep `codeql_workflow_probe.rb` beside the scanner when installing it;
 verify that dependency before replacing the existing scheduled script. The
-probe parses YAML structure without executing it, follows reusable workflow
-calls, and treats unreadable or unresolved calls as unswept. A sole
+probe parses YAML structure without executing it. Scheduled mode follows
+reusable calls and treats unreadable or unresolved calls as unswept. In
+installation mode with default setup enabled, an active reusable call from a
+workflow that runs in its own repository marks that repository as unswept
+without fetching the called workflow. With default setup off, inspection uses
+the workflow names and does not read their contents. A sole
 `workflow_call` trigger does not execute in the workflow's own repository;
 other triggers alongside it do. Commented action references do not count.
 Statically disabled jobs and steps are excluded. An unreadable workflow does
