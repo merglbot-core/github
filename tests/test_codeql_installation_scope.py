@@ -62,13 +62,16 @@ elif path == 'repos/merglbot-core/example/code-scanning/default-setup':
                                      'unknown_before_conflict', 'disabled_step',
                                      'disabled_job', 'disabled_reusable',
                                      'malformed_then_conflict', 'malformed_only',
-                                     'reusable_conflict_then_unreadable',
+                                     'reusable_conflict_then_unreadable', 'reusable_only_with_caller',
                                      'conflict_then_unreadable') else 'not-configured'
     languages = 'invalid fixture type' if mode == 'invalid_languages' else ['javascript']
     if os.environ.get('LARGE_REPORT') == '1':
         languages += ['fixture-language-' + str(i) for i in range(7500)]
     print(json.dumps({'state': state, 'languages': languages}))
 elif path == 'repos/merglbot-core/example/contents/.github/workflows':
+    if mode == 'reusable_caller_setup_off':
+        print(json.dumps([{'name': 'codeql.yml', 'type': 'file'}, {'name': 'support', 'type': 'dir'}]))
+        sys.exit(0)
     if mode == 'directory_object':
         print(json.dumps({'unexpected': True}))
         sys.exit(0)
@@ -86,13 +89,21 @@ elif path == 'repos/merglbot-core/example/contents/.github/workflows':
            'init_only', 'init_and_analyze',
            'unknown_before_conflict', 'disabled_step', 'disabled_job',
            'disabled_reusable', 'malformed_then_conflict',
-           'reusable_conflict_then_unreadable') else '[]')
+           'reusable_conflict_then_unreadable',
+           'reusable_only_with_caller') else '[]')
 elif path == 'repos/merglbot-core/example/contents/.github/workflows/codeql.yml':
+    if mode == 'reusable_caller_setup_off':
+        print('on: push')
+        print('jobs:')
+        print('  scan: &reusable')
+        print('    uses: merglbot-core/github/.github/workflows/reusable-codeql-analysis.yml@0123456789abcdef0123456789abcdef01234567')
+        print('  second: *reusable')
+        sys.exit(0)
     if mode in ('unreadable_candidate', 'unknown_before_conflict'):
         print('HTTP 403 not authorized', file=sys.stderr)
         sys.exit(1)
     print('on:')
-    print('  workflow_call:' if mode == 'reusable' else '  push:')
+    print('  workflow_call:' if mode in ('reusable', 'reusable_only_with_caller') else '  push:')
     if mode == 'dual_trigger':
         print('  workflow_call:')
     print('jobs:')
@@ -102,9 +113,12 @@ elif path == 'repos/merglbot-core/example/contents/.github/workflows/codeql.yml'
     if mode == 'disabled_reusable':
         print('    if: ${{ false }}')
     if mode in ('reusable_caller', 'nested_reusable', 'reusable_conflict_then_unreadable',
-                'disabled_reusable'):
+                'disabled_reusable', 'reusable_only_with_caller'):
         print('    uses: merglbot-core/github/.github/workflows/reusable-codeql-analysis.yml@0123456789abcdef0123456789abcdef01234567')
         if mode == 'reusable_conflict_then_unreadable':
+            print('  direct:')
+            print('    steps:')
+            print('      - uses: github/codeql-action/analyze@v4')
             print('  later:')
             print('    uses: merglbot-core/github/.github/workflows/missing.yml@0123456789abcdef0123456789abcdef01234567')
     else:
@@ -185,7 +199,8 @@ else:
         gh.chmod(0o755)
 
     def run_scanner(self, *, token=True, fixture_mode=None, org="merglbot-core", large_report=False,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, quiet=True, json_report=True, preload=None):
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, quiet=True, json_report=True, preload=None,
+                    installation=True):
         scope = json.loads(self.scope.read_text())
         scope["organization"] = org
         if fixture_mode in ("partial", "partial_conflict", "malformed_second"):
@@ -206,7 +221,11 @@ else:
         args = ["node"]
         if preload is not None:
             args.extend(["--require", str(preload)])
-        args.extend([str(SCRIPT), "--installation-scope", str(self.scope), "--output-dir", str(self.output)])
+        args.append(str(SCRIPT))
+        if installation:
+            args.extend(["--installation-scope", str(self.scope), "--output-dir", str(self.output)])
+        else:
+            args.extend(["--org", org])
         if json_report:
             args.append("--json")
         if quiet:
@@ -430,20 +449,52 @@ require('node:module').syncBuiltinESMExports();
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(json.loads(result.stdout)["status"], "CONFLICT")
 
-    def test_reusable_caller_follows_actual_workflow(self):
-        result = self.run_scanner(fixture_mode="reusable_caller")
+    def test_scheduled_reusable_caller_follows_actual_workflow(self):
+        result = self.run_scanner(fixture_mode="reusable_caller", installation=False)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(json.loads(result.stdout)["status"], "CONFLICT")
         self.assertIn('repos/merglbot-core/github/contents/.github/workflows/reusable-codeql-analysis.yml?ref=0123456789abcdef0123456789abcdef01234567',
                       [call[1] for call in self.calls_made()])
 
-    def test_nested_reusable_keeps_pinned_ref(self):
-        result = self.run_scanner(fixture_mode="nested_reusable")
+    def test_scheduled_nested_reusable_keeps_pinned_ref(self):
+        result = self.run_scanner(fixture_mode="nested_reusable", installation=False)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn('repos/merglbot-core/github/contents/.github/workflows/nested.yml?ref=0123456789abcdef0123456789abcdef01234567',
                       [call[1] for call in self.calls_made()])
 
-    def test_reusable_conflict_survives_later_unreadable_call(self):
+    def test_installation_reusable_caller_is_unswept_without_reading_target(self):
+        result = self.run_scanner(fixture_mode="reusable_caller")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["unswept"], ["merglbot-core/example"])
+        self.assertEqual(report["repos_swept"], 0)
+        self.assertEqual(report["conflicts"], [])
+        endpoints = [call[1] for call in self.calls_made()]
+        self.assertIn("repos/merglbot-core/example/contents/.github/workflows/codeql.yml", endpoints)
+        self.assertFalse(any(endpoint.startswith("repos/merglbot-core/github/") for endpoint in endpoints))
+
+    def test_installation_with_default_setup_off_does_not_read_workflow_contents(self):
+        result = self.run_scanner(fixture_mode="reusable_caller_setup_off")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["status"], "OK")
+        self.assertEqual(report["default_setup_configured"], 0)
+        self.assertEqual(report["repos_swept"], 1)
+        self.assertEqual(report["advanced_workflow"], 1)
+        self.assertEqual(report["unswept"], [])
+        self.assertEqual(report["errors"], [])
+        self.assertEqual([call[1] for call in self.calls_made()], [
+            "installation/repositories?per_page=100",
+            "repos/merglbot-core/example/code-scanning/default-setup",
+            "repos/merglbot-core/example/contents/.github/workflows",
+        ])
+
+    def test_reusable_only_workflow_does_not_make_its_own_repo_unswept(self):
+        result = self.run_scanner(fixture_mode="reusable_only_with_caller")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["unswept"], [])
+
+    def test_direct_conflict_survives_unverified_reusable_calls(self):
         result = self.run_scanner(fixture_mode="reusable_conflict_then_unreadable")
         self.assertEqual(result.returncode, 1, result.stderr)
         report = json.loads(result.stdout)
