@@ -220,6 +220,7 @@ function invokesCodeql(body, repo, ref = null, visited = new Set(), depth = 0) {
   let unknown = shape.step_uses.some(uses => uses.startsWith('./'));
   let found = shape.step_uses.some(uses => ANALYZE_ACTION.test(uses));
   if (!found && shape.step_uses.some(uses => INIT_ACTION.test(uses))) unknown = true;
+  if (scopeFile && shape.job_uses.length > 0) return { found, unknown: true };
   for (const uses of shape.job_uses) {
     let key, added = false;
     try {
