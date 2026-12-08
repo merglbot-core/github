@@ -1,0 +1,176 @@
+"""Decision tests for reusable-v6-reject-cancel.yml (merglbot-core/github#1123).
+
+The handler is inline Python inside the reusable workflow so that callers need no checkout of
+this repository; the test extracts the block between its BEGIN/END markers and loads it.
+"""
+
+import json
+import os
+from pathlib import Path
+import tempfile
+import textwrap
+import types
+import unittest
+from unittest import mock
+
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "reusable-v6-reject-cancel.yml"
+REPO = "merglbot-core/infra"
+HEAD = "a" * 40
+OTHER = "b" * 40
+
+
+def load_handler():
+    text = WORKFLOW.read_text(encoding="utf-8")
+    start = text.rindex("\n", 0, text.index("# BEGIN v6_reject_cancel")) + 1
+    end = text.index("# END v6_reject_cancel")
+    module = types.ModuleType("v6_reject_cancel")
+    exec(compile(textwrap.dedent(text[start:end]), str(WORKFLOW), "exec"), module.__dict__)
+    return module
+
+
+H = load_handler()
+
+
+def summary(**overrides):
+    values = {
+        "MERGLBOT_REVIEW_SOURCE": f"{REPO}#7", "MERGLBOT_REVIEW_HEAD_SHA": HEAD,
+        "MERGLBOT_MARKER_STATUS": "parseable_receipt", "MERGLBOT_REVIEW_VERDICT": "changes_required",
+        "MERGLBOT_AUTONOMOUS_NEXT_ACTION": "fix_findings", "MERGLBOT_ACTIONABLE_FINDINGS_COUNT": "4",
+        "MERGLBOT_LOCAL_PRIMARY_ENGINE_EVIDENCE": "codex:fail,claude:pass"}
+    values.update(overrides)
+    return "\n".join(f"<!-- {key}: {value} -->" for key, value in values.items() if value is not None)
+
+
+def v6_run(run_id=1, completed_at="2026-12-08T10:00:00Z", app=3518182, status="completed", text=None, name=None):
+    return {"id": run_id, "name": name or "Merglbot PR Assistant v6", "app": {"id": app}, "status": status,
+            "completed_at": completed_at if status == "completed" else None, "output": {"summary": text or summary()}}
+
+
+def wf_run(run_id, path=".github/workflows/ci.yml", status="in_progress", conclusion=None,
+           head=HEAD, event="pull_request", attempt=1):
+    return {"id": run_id, "path": path, "status": status, "conclusion": conclusion, "head_sha": head,
+            "event": event, "run_attempt": attempt}
+
+
+class SelectorTests(unittest.TestCase):
+    def test_newest_completed_by_completed_at_then_id(self):
+        runs = [v6_run(5, "2026-12-08T10:00:00Z"), v6_run(9, "2026-12-08T10:00:00Z"), v6_run(3, "2026-12-08T09:00:00Z")]
+        self.assertEqual(H.select_receipt(runs), ("selected", runs[1]))
+
+    def test_foreign_publisher_with_the_same_name_blocks_everything(self):
+        self.assertEqual(H.select_receipt([v6_run(1), v6_run(2, app=1)])[0], "publisher_mismatch")
+
+    def test_any_active_v6_run_means_pending(self):
+        self.assertEqual(H.select_receipt([v6_run(1), v6_run(2, status="in_progress")])[0], "pending")
+
+    def test_other_check_names_are_ignored(self):
+        self.assertEqual(H.select_receipt([v6_run(1, name="ci", app=15368)])[0], "no_v6_run")
+
+
+class ClassifyTests(unittest.TestCase):
+    def classify(self, **overrides):
+        return H.classify(v6_run(text=summary(**overrides)), REPO, 7, HEAD)
+
+    def test_real_rejection_shape_is_reject(self):
+        self.assertEqual(self.classify(), "reject")
+
+    def test_every_missing_rejection_condition_is_not_reject(self):
+        for overrides in ({"MERGLBOT_REVIEW_VERDICT": "approved_for_closeout"},
+                          {"MERGLBOT_REVIEW_VERDICT": "blocked_missing_authority"},
+                          {"MERGLBOT_AUTONOMOUS_NEXT_ACTION": "wait_provider"},
+                          {"MERGLBOT_ACTIONABLE_FINDINGS_COUNT": "0"},
+                          {"MERGLBOT_ACTIONABLE_FINDINGS_COUNT": "unknown"},
+                          {"MERGLBOT_ACTIONABLE_FINDINGS_COUNT": None},
+                          {"MERGLBOT_LOCAL_PRIMARY_ENGINE_EVIDENCE": "codex:skipped,claude:pass"},
+                          {"MERGLBOT_LOCAL_PRIMARY_ENGINE_EVIDENCE": None}):
+            with self.subTest(overrides=overrides):
+                self.assertEqual(self.classify(**overrides), "not_reject")
+
+    def test_receipt_of_another_pr_head_or_unparseable_is_unbound(self):
+        cases = {"MERGLBOT_REVIEW_SOURCE": f"{REPO}#8", "MERGLBOT_REVIEW_HEAD_SHA": OTHER,
+                 "MERGLBOT_MARKER_STATUS": "check_only_receipt"}
+        for key, value in cases.items():
+            with self.subTest(key=key):
+                self.assertTrue(self.classify(**{key: value}).startswith("unbound:"))
+        self.assertEqual(H.classify(v6_run(text=summary(MERGLBOT_REVIEW_SOURCE=None)), REPO, 7, HEAD),
+                         "unbound:foreign_source")
+
+    def test_contradictory_duplicate_marker_is_unbound(self):
+        text = summary() + "\n<!-- MERGLBOT_REVIEW_VERDICT: approved_for_closeout -->"
+        self.assertEqual(H.classify(v6_run(text=text), REPO, 7, HEAD), "unbound:contradictory_markers")
+
+
+class PlanTests(unittest.TestCase):
+    HEAVY = {".github/workflows/ci.yml"}
+
+    def test_reject_cancels_only_active_heavy_runs_of_this_head(self):
+        runs = [wf_run(1), wf_run(2, status="queued"), wf_run(3, status="completed", conclusion="success"),
+                wf_run(4, path=".github/workflows/lint.yml"), wf_run(5, head=OTHER), wf_run(6, event="push")]
+        self.assertEqual(H.plan("reject", runs, self.HEAVY, HEAD), ("cancel", [1, 2]))
+
+    def test_not_reject_reruns_cancelled_heavy_runs_once(self):
+        runs = [wf_run(1, status="completed", conclusion="cancelled"),
+                wf_run(2, status="completed", conclusion="cancelled", attempt=2),
+                wf_run(3, status="completed", conclusion="failure"), wf_run(4)]
+        self.assertEqual(H.plan("not_reject", runs, self.HEAVY, HEAD), ("rerun", [1]))
+
+    def test_unbound_verdict_never_acts(self):
+        runs = [wf_run(1), wf_run(2, status="completed", conclusion="cancelled")]
+        for verdict in ("unbound:pending", "unbound:foreign_head", "unbound:not_current_head"):
+            self.assertEqual(H.plan(verdict, runs, self.HEAVY, HEAD), ("none", []))
+
+
+class MainTests(unittest.TestCase):
+    def run_main(self, mode, verdict_text, pr_head=HEAD, event_app=3518182):
+        calls = []
+        responses = {
+            f"/repos/{REPO}/pulls/7": {"state": "open", "head": {"sha": pr_head}},
+            f"/repos/{REPO}/commits/{HEAD}/check-runs?filter=all": {"check_runs": [v6_run(text=verdict_text)]},
+            f"/repos/{REPO}/actions/runs?head_sha={HEAD}": {"workflow_runs": [wf_run(11), wf_run(12, status="completed", conclusion="cancelled")]},
+        }
+
+        def fake_api(method, path):
+            calls.append((method, path))
+            if method == "POST":
+                return None
+            return responses[path.split("&per_page")[0].split("?per_page")[0]]
+
+        with tempfile.TemporaryDirectory() as directory:
+            event = Path(directory) / "event.json"
+            event.write_text(json.dumps({"check_run": {"id": 99, "head_sha": HEAD, "name": "Merglbot PR Assistant v6",
+                                                       "app": {"id": event_app}, "pull_requests": [{"number": 7}]}}))
+            env = {"REPOSITORY": REPO, "MODE": mode, "EVENT_PATH": str(event),
+                   "HEAVY_WORKFLOWS": ".github/workflows/ci.yml\n", "API_URL": "https://api.invalid", "GH_TOKEN": "x"}
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(H, "api", fake_api), \
+                    mock.patch("builtins.print") as printed:
+                os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                self.assertEqual(H.main(), 0)
+        record = json.loads(printed.call_args.args[0].removeprefix("V6_REJECT_CANCEL "))
+        return record, calls
+
+    def test_shadow_never_writes(self):
+        record, calls = self.run_main("shadow", summary())
+        self.assertEqual(record["decisions"][0]["action"], "cancel")
+        self.assertEqual(record["decisions"][0]["runs"], [11])
+        self.assertFalse([call for call in calls if call[0] != "GET"])
+
+    def test_enforce_cancels_rejected_and_reruns_approved_head(self):
+        record, calls = self.run_main("enforce", summary())
+        self.assertIn(("POST", f"/repos/{REPO}/actions/runs/11/cancel"), calls)
+        approved = summary(MERGLBOT_REVIEW_VERDICT="approved_for_closeout", MERGLBOT_AUTONOMOUS_NEXT_ACTION="safe_to_merge",
+                           MERGLBOT_ACTIONABLE_FINDINGS_COUNT="0", MERGLBOT_LOCAL_PRIMARY_ENGINE_EVIDENCE="codex:pass")
+        record, calls = self.run_main("enforce", approved)
+        self.assertEqual(record["decisions"][0]["applied"], [12])
+        self.assertIn(("POST", f"/repos/{REPO}/actions/runs/12/rerun"), calls)
+
+    def test_stale_head_or_foreign_app_does_nothing(self):
+        record, calls = self.run_main("enforce", summary(), pr_head=OTHER)
+        self.assertEqual(record["decisions"][0]["action"], "none")
+        self.assertFalse([call for call in calls if call[0] == "POST"])
+        record, calls = self.run_main("enforce", summary(), event_app=1)
+        self.assertEqual(record.get("skipped"), "not_v6_event")
+        self.assertFalse(calls)
+
+
+if __name__ == "__main__":
+    unittest.main()
