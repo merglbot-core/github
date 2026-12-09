@@ -137,16 +137,25 @@ class PlanTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
-    def run_main(self, verdict_text, pr_head=HEAD, event_app=3518182, truncated=None):
-        calls = []
+    APPROVED = None
+
+    def run_main(self, verdict_text, mode="shadow", pr_heads=(HEAD,), comment_app=3518182, on_pr=True,
+                 truncated=None, post_error=None):
+        """Runs main() on an issue_comment event; `pr_heads` are the successive PR head reads."""
+        calls, heads = [], list(pr_heads)
         responses = {
-            f"/repos/{REPO}/pulls/7": {"state": "open", "head": {"sha": pr_head}},
             f"/repos/{REPO}/commits/{HEAD}/check-runs?filter=all": {"check_runs": [v6_run(text=verdict_text)], "total_count": 1},
             f"/repos/{REPO}/actions/runs?head_sha={HEAD}": {"workflow_runs": [wf_run(11), wf_run(12, status="completed", conclusion="cancelled")], "total_count": 2},
         }
 
         def fake_api(method, path):
             calls.append((method, path))
+            if method == "POST":
+                if post_error:
+                    raise H.ApiError(post_error)
+                return None
+            if path == f"/repos/{REPO}/pulls/7":
+                return {"state": "open", "head": {"sha": heads.pop(0) if len(heads) > 1 else heads[0]}}
             base = path.split("&per_page")[0].split("?per_page")[0]
             if truncated and base == truncated[0]:
                 if len(truncated) > 2:  # short page, larger reported total
@@ -157,10 +166,13 @@ class MainTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             event = Path(directory) / "event.json"
-            event.write_text(json.dumps({"check_run": {"id": 99, "head_sha": HEAD, "name": "Merglbot PR Assistant v6",
-                                                       "app": {"id": event_app}, "pull_requests": [{"number": 7}]}}))
-            env = {"REPOSITORY": REPO, "EVENT_PATH": str(event),
-                   "HEAVY_WORKFLOWS": ".github/workflows/ci.yml\n", "API_URL": "https://api.invalid", "GH_TOKEN": "x"}
+            issue = {"number": 7}
+            if on_pr:
+                issue["pull_request"] = {"url": "x"}
+            event.write_text(json.dumps({"comment": {"id": 99, "performed_via_github_app": {"id": comment_app}},
+                                         "issue": issue}))
+            env = {"REPOSITORY": REPO, "MODE": mode, "EVENT_PATH": str(event),
+                   "HEAVY_WORKFLOWS": ".github/workflows/ci.yml\n", "GH_TOKEN": "x"}
             with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(H, "api", fake_api), \
                     mock.patch("builtins.print") as printed:
                 os.environ.pop("GITHUB_STEP_SUMMARY", None)
@@ -168,28 +180,49 @@ class MainTests(unittest.TestCase):
         record = json.loads(printed.call_args.args[0].removeprefix("V6_REJECT_CANCEL "))
         return record, calls
 
+    @staticmethod
+    def approved():
+        return summary(MERGLBOT_REVIEW_VERDICT="approved_for_closeout", MERGLBOT_AUTONOMOUS_NEXT_ACTION="safe_to_merge",
+                       MERGLBOT_ACTIONABLE_FINDINGS_COUNT="0", MERGLBOT_LOCAL_PRIMARY_ENGINE_EVIDENCE="codex:pass")
+
     def test_shadow_never_writes(self):
         record, calls = self.run_main(summary())
-        self.assertEqual(record["mode"], "shadow")
-        self.assertEqual(record["decisions"][0]["action"], "cancel")
-        self.assertEqual(record["decisions"][0]["runs"], [11])
+        decision = record["decisions"][0]
+        self.assertEqual((record["mode"], decision["action"], decision["runs"], decision["applied"]),
+                         ("shadow", "cancel", [11], []))
         self.assertFalse([call for call in calls if call[0] != "GET"])
 
-    def test_approved_head_names_cancelled_runs_without_writing(self):
-        approved = summary(MERGLBOT_REVIEW_VERDICT="approved_for_closeout", MERGLBOT_AUTONOMOUS_NEXT_ACTION="safe_to_merge",
-                           MERGLBOT_ACTIONABLE_FINDINGS_COUNT="0", MERGLBOT_LOCAL_PRIMARY_ENGINE_EVIDENCE="codex:pass")
-        record, calls = self.run_main(approved)
-        self.assertEqual((record["decisions"][0]["action"], record["decisions"][0]["runs"]), ("rerun", [12]))
-        self.assertFalse([call for call in calls if call[0] != "GET"])
+    def test_enforce_cancels_rejected_head(self):
+        record, calls = self.run_main(summary(), mode="enforce")
+        self.assertEqual(record["decisions"][0]["applied"], [11])
+        self.assertEqual([call for call in calls if call[0] == "POST"], [("POST", f"/repos/{REPO}/actions/runs/11/cancel")])
+
+    def test_enforce_reruns_cancelled_runs_once_the_head_is_approved(self):
+        record, calls = self.run_main(self.approved(), mode="enforce")
+        self.assertEqual(record["decisions"][0]["applied"], [12])
+        self.assertEqual([call for call in calls if call[0] == "POST"], [("POST", f"/repos/{REPO}/actions/runs/12/rerun")])
+
+    def test_enforce_does_nothing_when_the_head_moved_before_acting(self):
+        record, calls = self.run_main(summary(), mode="enforce", pr_heads=(HEAD, OTHER))
+        self.assertEqual(record["decisions"][0]["applied_skipped"], "head_moved")
+        self.assertFalse([call for call in calls if call[0] == "POST"])
+
+    def test_enforce_records_api_errors(self):
+        record, _ = self.run_main(summary(), mode="enforce", post_error=409)
+        decision = record["decisions"][0]
+        self.assertEqual((decision["applied"], decision["errors"]), ([], [{"run": 11, "http_status": 409}]))
 
     def test_truncated_check_run_inventory_decides_nothing(self):
-        record, _ = self.run_main(summary(), truncated=(f"/repos/{REPO}/commits/{HEAD}/check-runs?filter=all", "check_runs"))
+        record, calls = self.run_main(summary(), mode="enforce",
+                                      truncated=(f"/repos/{REPO}/commits/{HEAD}/check-runs?filter=all", "check_runs"))
         decision = record["decisions"][0]
-        self.assertEqual(decision["verdict"], "unbound:inventory_incomplete")
-        self.assertEqual((decision["action"], decision["runs"]), ("none", []))
+        self.assertEqual((decision["verdict"], decision["action"], decision["runs"]),
+                         ("unbound:inventory_incomplete", "none", []))
+        self.assertFalse([call for call in calls if call[0] == "POST"])
 
     def test_truncated_run_inventory_decides_nothing(self):
-        record, _ = self.run_main(summary(), truncated=(f"/repos/{REPO}/actions/runs?head_sha={HEAD}", "workflow_runs"))
+        record, _ = self.run_main(summary(), mode="enforce",
+                                  truncated=(f"/repos/{REPO}/actions/runs?head_sha={HEAD}", "workflow_runs"))
         decision = record["decisions"][0]
         self.assertEqual((decision["action"], decision["runs"], decision["runs_inventory"]), ("none", [], "incomplete"))
 
@@ -200,18 +233,23 @@ class MainTests(unittest.TestCase):
         decision = record["decisions"][0]
         self.assertEqual((decision["action"], decision["runs"], decision["runs_inventory"]), ("none", [], "incomplete"))
 
-    def test_stale_head_or_foreign_app_does_nothing(self):
-        record, calls = self.run_main(summary(), pr_head=OTHER)
-        self.assertEqual(record["decisions"][0]["action"], "none")
-        record, calls = self.run_main(summary(), event_app=1)
-        self.assertEqual(record.get("skipped"), "not_v6_event")
+    def test_foreign_comment_or_plain_issue_does_nothing(self):
+        for kwargs in ({"comment_app": 1}, {"on_pr": False}):
+            record, calls = self.run_main(summary(), mode="enforce", **kwargs)
+            self.assertEqual(record.get("skipped"), "not_v6_event")
+            self.assertFalse(calls)
+
+    def test_unknown_mode_does_nothing(self):
+        record, calls = self.run_main(summary(), mode="apply")
+        self.assertEqual(record.get("error"), "unknown_mode")
         self.assertFalse(calls)
 
-    def test_workflow_has_no_mode_input_and_no_write_path(self):
+    def test_workflow_contract(self):
         text = WORKFLOW.read_text(encoding="utf-8")
-        self.assertNotIn("inputs.mode", text)
-        self.assertNotIn('"POST"', text)
-        self.assertNotIn("actions: write", text.split("jobs:", 1)[1])
+        job = text.split("jobs:", 1)[1]
+        self.assertIn("actions: write", job)
+        self.assertIn("issue_comment:", text)
+        self.assertIn("group: v6-reject-cancel-${{ github.event.issue.number }}", job)
 
 
 class ApiTransportTest(unittest.TestCase):
