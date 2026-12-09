@@ -106,7 +106,9 @@ jobs:
               completed = [run for run in named if run.get("completed_at")]
               if not completed:
                   return "no_completed_run", None
-              return "selected", max(completed, key=lambda run: (run["completed_at"], run["id"]))
+              # Newest completed run by (completed_at, id); ids are unique, so the pair is unique.
+              newest = max((run["completed_at"], run["id"]) for run in completed)
+              return "selected", next(run for run in completed if (run["completed_at"], run["id"]) == newest)
 
           def classify(receipt, repository, pr_number, head_sha):
               """Returns 'reject', 'not_reject' or 'unbound:<reason>' for the selected receipt."""
