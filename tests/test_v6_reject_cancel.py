@@ -179,7 +179,7 @@ class MainTests(unittest.TestCase):
                 issue["pull_request"] = {"url": "x"}
             event.write_text(json.dumps({"comment": {"id": 99, "performed_via_github_app": {"id": comment_app}},
                                          "issue": issue}))
-            env = {"REPOSITORY": REPO, "EVENT_PATH": str(event),
+            env = {"REPOSITORY": REPO, "GITHUB_EVENT_PATH": str(event),
                    "HEAVY_WORKFLOWS": ".github/workflows/ci.yml\n.github/workflows/e2e.yml\n", "GH_TOKEN": "x"}
             with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(H, "api", fake_api), \
                     mock.patch("builtins.print") as printed:
@@ -234,6 +234,8 @@ class MainTests(unittest.TestCase):
 
     def test_workflow_contract(self):
         text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("github.event_path", text)  # not an expression property; it renders empty
+        self.assertIn('os.environ["GITHUB_EVENT_PATH"]', text)
         job = text.split("jobs:", 1)[1]
         self.assertNotIn("actions: write", text)
         self.assertNotIn("inputs.mode", text)

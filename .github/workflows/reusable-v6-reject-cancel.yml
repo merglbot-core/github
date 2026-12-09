@@ -68,7 +68,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           HEAVY_WORKFLOWS: ${{ inputs.heavy_workflows }}
-          EVENT_PATH: ${{ github.event_path }}
         run: |
           python3 -I - <<'PY'
           # BEGIN v6_reject_cancel
@@ -211,7 +210,8 @@ jobs:
           def main():
               repository = os.environ["REPOSITORY"]
               heavy = {line.strip() for line in os.environ.get("HEAVY_WORKFLOWS", "").splitlines() if line.strip()}
-              with open(os.environ["EVENT_PATH"], encoding="utf-8") as handle:
+              # The runner sets GITHUB_EVENT_PATH; the github context has no event-path property (renders empty).
+              with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as handle:
                   event = json.load(handle)
               comment, issue = event.get("comment") or {}, event.get("issue") or {}
               record = {"repository": repository, "mode": "shadow", "trigger_comment": comment.get("id"), "decisions": []}
