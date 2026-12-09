@@ -301,6 +301,48 @@ jobs:
     if: ${{ !cancelled() && needs.runtime-changes.outputs.runtime != 'false' }}
 ```
 
+## reusable-v6-reject-cancel.yml (shadow)
+
+Shadow evidence for github#1123: after every completed `Merglbot PR Assistant v6` check run it
+reads the V6 receipt of that head (selector of `MERGLBOT_PR_ASSISTANT_V6.md` section 3: App
+3518182 only, any active run = pending, newest completed by `(completed_at, id)`, bound to this
+PR and head) and logs which heavy test runs it would cancel on a rejected head
+(`changes_required` + `fix_findings` + positive count + a produced engine `fail`) or re-run once
+the head is no longer rejected. Output: one `V6_REJECT_CANCEL {...}` JSON line and a job summary.
+
+- **Trigger and permissions:** the caller runs it on `check_run: completed`, filtered to App
+  3518182 and the V6 check name, and grants `actions: read`, `checks: read`,
+  `pull-requests: read`, `contents: read`. GitHub API calls go through `gh api`; the job token
+  stays in gh's environment.
+- **Mode:** shadow only, no write path. A called workflow can only narrow its caller's token, so
+  cancelling needs a separate write-capable workflow; that pilot is its own owner-merged change.
+- **Run selection:** a run counts only when its head SHA, `pull_request` event, workflow path
+  (ref suffix such as `@refs/pull/7/merge` stripped) and its `pull_requests` association with the
+  reviewed PR all match. Runs of another or no PR are never named.
+- **Recovery and fail-closed behaviour:** a foreign publisher, pending run, foreign or unparseable
+  receipt, stale head, or a listing truncated after 10 pages (`unbound:inventory_incomplete`,
+  `runs_inventory: incomplete`) decides nothing. A failed API call fails the job; nothing has been
+  changed, so the next V6 check run simply evaluates again.
+
+```yaml
+on:
+  check_run:
+    types: [completed]
+permissions:
+  contents: read
+jobs:
+  v6-reject-cancel:
+    if: github.event.check_run.app.id == 3518182 && github.event.check_run.name == 'Merglbot PR Assistant v6'
+    permissions:
+      actions: read
+      checks: read
+      pull-requests: read
+    uses: merglbot-core/github/.github/workflows/reusable-v6-reject-cancel.yml@<40-hex sha>
+    with:
+      heavy_workflows: |
+        .github/workflows/ci.yml
+```
+
 ## reusable-deploy-cloud-run-wif.yml: env_vars
 
 `env_vars` takes the same comma-separated `NAME=value` list as the secrets-based variant. By default it is

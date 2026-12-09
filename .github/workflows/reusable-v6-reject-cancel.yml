@@ -7,11 +7,10 @@
 # head is later not rejected, it names the heavy runs of that head that ended cancelled, so they
 # can be run again. The final head of a pull request is never delayed: tests still start at once.
 #
-# Modes:
-#   shadow  (default) - read only; writes one `V6_REJECT_CANCEL {...}` JSON line and a job
-#                       summary with what it would cancel or re-run. Needs no write permission.
-#   enforce           - additionally cancels / re-runs. Only for a caller whose own job grants
-#                       `actions: write`; that caller is a separate, owner-merged change.
+# Shadow only: read only; writes one `V6_REJECT_CANCEL {...}` JSON line and a job summary with
+# what it would cancel or re-run, and never writes to the Actions API. A called workflow can only
+# narrow its caller's token, so cancelling needs a separately reviewed, write-capable workflow;
+# that enforce step is its own owner-merged change (github#1123 pilot), not an input of this one.
 #
 # Receipt selection follows MERGLBOT_PR_ASSISTANT_V6.md section 3: every check run named
 # "Merglbot PR Assistant v6" on the head must come from App 3518182 (else publisher_mismatch,
@@ -45,11 +44,6 @@ on:
         description: 'Newline-separated workflow paths (.github/workflows/<file>) whose runs may be cancelled on a rejected head'
         required: true
         type: string
-      mode:
-        description: 'shadow (log only) or enforce (cancel and re-run)'
-        required: false
-        type: string
-        default: 'shadow'
 
 permissions:
   contents: read
@@ -69,7 +63,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           HEAVY_WORKFLOWS: ${{ inputs.heavy_workflows }}
-          MODE: ${{ inputs.mode }}
           EVENT_PATH: ${{ github.event_path }}
         run: |
           python3 -I - <<'PY'
@@ -129,11 +122,20 @@ jobs:
                           and produced_fail)
               return "reject" if rejected else "not_reject"
 
-          def plan(verdict, runs, heavy, head_sha):
-              """Runs to cancel (rejected head) or to re-run (head no longer rejected)."""
+          def workflow_path(run):
+              """Run path without a ref suffix (`.github/workflows/ci.yml@refs/pull/7/merge`)."""
+              return (run.get("path") or "").split("@", 1)[0]
+
+          def plan(verdict, runs, heavy, head_sha, pr_number):
+              """Runs to cancel (rejected head) or to re-run (head no longer rejected).
+
+              A run counts only when it is associated with the reviewed pull request; a run with no
+              or another association (for example a second PR on the same head) is never named.
+              """
               own = [run for run in runs
                      if run.get("head_sha") == head_sha and run.get("event") == "pull_request"
-                     and run.get("path") in heavy]
+                     and workflow_path(run) in heavy
+                     and pr_number in {pr.get("number") for pr in run.get("pull_requests") or []}]
               if verdict == "reject":
                   return "cancel", sorted(run["id"] for run in own if run.get("status") in ACTIVE)
               if verdict == "not_reject":
@@ -158,6 +160,9 @@ jobs:
                   raise ApiError(int(status.group(1)) if status else None)
               return json.loads(result.stdout) if result.stdout.strip() else None
 
+          class InventoryIncomplete(Exception):
+              """More than 10 pages: the listing is incomplete, so nothing may be decided from it."""
+
           def paged(path, key):
               items, page = [], 1
               while True:
@@ -165,57 +170,58 @@ jobs:
                   data = api("GET", f"{path}{joiner}per_page=100&page={page}")
                   batch = data[key] if key else data
                   items.extend(batch)
-                  if len(batch) < 100 or page >= 10:
+                  if len(batch) < 100:
                       return items
+                  if page >= 10:
+                      raise InventoryIncomplete(path)
                   page += 1
 
           def main():
-              repository, mode = os.environ["REPOSITORY"], os.environ.get("MODE", "shadow")
+              repository = os.environ["REPOSITORY"]
               heavy = {line.strip() for line in os.environ.get("HEAVY_WORKFLOWS", "").splitlines() if line.strip()}
               with open(os.environ["EVENT_PATH"], encoding="utf-8") as handle:
                   check_run = json.load(handle)["check_run"]
               head_sha = check_run["head_sha"]
-              record = {"repository": repository, "head_sha": head_sha, "mode": mode,
+              record = {"repository": repository, "head_sha": head_sha, "mode": "shadow",
                         "trigger_check_run": check_run.get("id"), "decisions": []}
-              if mode not in {"shadow", "enforce"}:
-                  record["error"] = "unknown_mode"
-              elif (check_run.get("app") or {}).get("id") != V6_APP_ID or check_run.get("name") != V6_NAME:
+              if (check_run.get("app") or {}).get("id") != V6_APP_ID or check_run.get("name") != V6_NAME:
                   record["skipped"] = "not_v6_event"
               else:
                   numbers = sorted({pr["number"] for pr in check_run.get("pull_requests") or []})
                   if not numbers:
                       numbers = sorted({pr["number"] for pr in api("GET", f"/repos/{repository}/commits/{head_sha}/pulls")
                                         if pr.get("state") == "open"})
-                  check_runs = paged(f"/repos/{repository}/commits/{head_sha}/check-runs?filter=all", "check_runs")
+                  try:
+                      check_runs = paged(f"/repos/{repository}/commits/{head_sha}/check-runs?filter=all", "check_runs")
+                  except InventoryIncomplete:
+                      check_runs = None
+                  try:
+                      runs = paged(f"/repos/{repository}/actions/runs?head_sha={head_sha}", "workflow_runs")
+                  except InventoryIncomplete:
+                      runs = None
                   for number in numbers:
                       decision = {"pr": number}
                       pull = api("GET", f"/repos/{repository}/pulls/{number}")
                       if pull.get("state") != "open" or (pull.get("head") or {}).get("sha") != head_sha:
                           decision["verdict"] = "unbound:not_current_head"
+                      elif check_runs is None:
+                          decision["verdict"] = "unbound:inventory_incomplete"
                       else:
                           reason, receipt = select_receipt(check_runs)
                           decision["selector"] = reason
                           decision["receipt"] = receipt and receipt["id"]
                           decision["verdict"] = classify(receipt, repository, number, head_sha) if receipt else "unbound:" + reason
-                      runs = paged(f"/repos/{repository}/actions/runs?head_sha={head_sha}", "workflow_runs")
-                      action, ids = plan(decision["verdict"], runs, heavy, head_sha)
-                      decision.update(action=action, runs=ids, applied=[])
-                      if mode == "enforce" and ids:
-                          # Re-read the head right before acting; a newer head makes this moot.
-                          if (api("GET", f"/repos/{repository}/pulls/{number}").get("head") or {}).get("sha") == head_sha:
-                              for run_id in ids:
-                                  suffix = "cancel" if action == "cancel" else "rerun"
-                                  try:
-                                      api("POST", f"/repos/{repository}/actions/runs/{run_id}/{suffix}")
-                                      decision["applied"].append(run_id)
-                                  except ApiError as exc:
-                                      decision.setdefault("errors", []).append({"run": run_id, "http_status": exc.code})
+                      if runs is None:
+                          decision.update(action="none", runs=[], runs_inventory="incomplete")
+                      else:
+                          action, ids = plan(decision["verdict"], runs, heavy, head_sha, number)
+                          decision.update(action=action, runs=ids)
                       record["decisions"].append(decision)
               print("V6_REJECT_CANCEL " + json.dumps(record, sort_keys=True))
               summary = os.environ.get("GITHUB_STEP_SUMMARY")
               if summary:
                   with open(summary, "a", encoding="utf-8") as handle:
-                      handle.write("### V6 reject-cancel (" + mode + ")\n\n```json\n" + json.dumps(record, indent=2, sort_keys=True) + "\n```\n")
+                      handle.write("### V6 reject-cancel (shadow)\n\n```json\n" + json.dumps(record, indent=2, sort_keys=True) + "\n```\n")
               return 0
 
           if __name__ == "__main__":

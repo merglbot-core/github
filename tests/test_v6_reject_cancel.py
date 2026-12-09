@@ -47,9 +47,9 @@ def v6_run(run_id=1, completed_at="2026-12-08T10:00:00Z", app=3518182, status="c
 
 
 def wf_run(run_id, path=".github/workflows/ci.yml", status="in_progress", conclusion=None,
-           head=HEAD, event="pull_request", attempt=1):
+           head=HEAD, event="pull_request", attempt=1, prs=(7,)):
     return {"id": run_id, "path": path, "status": status, "conclusion": conclusion, "head_sha": head,
-            "event": event, "run_attempt": attempt}
+            "event": event, "run_attempt": attempt, "pull_requests": [{"number": n} for n in prs]}
 
 
 class SelectorTests(unittest.TestCase):
@@ -106,22 +106,32 @@ class PlanTests(unittest.TestCase):
     def test_reject_cancels_only_active_heavy_runs_of_this_head(self):
         runs = [wf_run(1), wf_run(2, status="queued"), wf_run(3, status="completed", conclusion="success"),
                 wf_run(4, path=".github/workflows/lint.yml"), wf_run(5, head=OTHER), wf_run(6, event="push")]
-        self.assertEqual(H.plan("reject", runs, self.HEAVY, HEAD), ("cancel", [1, 2]))
+        self.assertEqual(H.plan("reject", runs, self.HEAVY, HEAD, 7), ("cancel", [1, 2]))
 
     def test_not_reject_reruns_cancelled_heavy_runs_once(self):
         runs = [wf_run(1, status="completed", conclusion="cancelled"),
                 wf_run(2, status="completed", conclusion="cancelled", attempt=2),
                 wf_run(3, status="completed", conclusion="failure"), wf_run(4)]
-        self.assertEqual(H.plan("not_reject", runs, self.HEAVY, HEAD), ("rerun", [1]))
+        self.assertEqual(H.plan("not_reject", runs, self.HEAVY, HEAD, 7), ("rerun", [1]))
 
     def test_unbound_verdict_never_acts(self):
         runs = [wf_run(1), wf_run(2, status="completed", conclusion="cancelled")]
         for verdict in ("unbound:pending", "unbound:foreign_head", "unbound:not_current_head"):
-            self.assertEqual(H.plan(verdict, runs, self.HEAVY, HEAD), ("none", []))
+            self.assertEqual(H.plan(verdict, runs, self.HEAVY, HEAD, 7), ("none", []))
+
+    def test_ref_qualified_run_path_matches_the_bare_workflow(self):
+        runs = [wf_run(1, path=".github/workflows/ci.yml@refs/pull/7/merge"),
+                wf_run(2, path=".github/workflows/ci.yml.bak@refs/pull/7/merge")]
+        self.assertEqual(H.plan("reject", runs, self.HEAVY, HEAD, 7), ("cancel", [1]))
+
+    def test_runs_of_another_or_no_pull_request_are_never_named(self):
+        runs = [wf_run(1), wf_run(2, prs=(8,)), wf_run(3, prs=()), wf_run(4, prs=(7, 8))]
+        self.assertEqual(H.plan("reject", runs, self.HEAVY, HEAD, 7), ("cancel", [1, 4]))
+        self.assertEqual(H.plan("reject", runs, self.HEAVY, HEAD, 8), ("cancel", [2, 4]))
 
 
 class MainTests(unittest.TestCase):
-    def run_main(self, mode, verdict_text, pr_head=HEAD, event_app=3518182):
+    def run_main(self, verdict_text, pr_head=HEAD, event_app=3518182, truncated=None):
         calls = []
         responses = {
             f"/repos/{REPO}/pulls/7": {"state": "open", "head": {"sha": pr_head}},
@@ -131,15 +141,16 @@ class MainTests(unittest.TestCase):
 
         def fake_api(method, path):
             calls.append((method, path))
-            if method == "POST":
-                return None
-            return responses[path.split("&per_page")[0].split("?per_page")[0]]
+            base = path.split("&per_page")[0].split("?per_page")[0]
+            if truncated and base == truncated[0]:
+                return {truncated[1]: [{"id": n, "name": "x", "status": "completed"} for n in range(100)]}
+            return responses[base]
 
         with tempfile.TemporaryDirectory() as directory:
             event = Path(directory) / "event.json"
             event.write_text(json.dumps({"check_run": {"id": 99, "head_sha": HEAD, "name": "Merglbot PR Assistant v6",
                                                        "app": {"id": event_app}, "pull_requests": [{"number": 7}]}}))
-            env = {"REPOSITORY": REPO, "MODE": mode, "EVENT_PATH": str(event),
+            env = {"REPOSITORY": REPO, "EVENT_PATH": str(event),
                    "HEAVY_WORKFLOWS": ".github/workflows/ci.yml\n", "API_URL": "https://api.invalid", "GH_TOKEN": "x"}
             with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(H, "api", fake_api), \
                     mock.patch("builtins.print") as printed:
@@ -149,28 +160,42 @@ class MainTests(unittest.TestCase):
         return record, calls
 
     def test_shadow_never_writes(self):
-        record, calls = self.run_main("shadow", summary())
+        record, calls = self.run_main(summary())
+        self.assertEqual(record["mode"], "shadow")
         self.assertEqual(record["decisions"][0]["action"], "cancel")
         self.assertEqual(record["decisions"][0]["runs"], [11])
         self.assertFalse([call for call in calls if call[0] != "GET"])
 
-    def test_enforce_cancels_rejected_and_reruns_approved_head(self):
-        record, calls = self.run_main("enforce", summary())
-        self.assertIn(("POST", f"/repos/{REPO}/actions/runs/11/cancel"), calls)
+    def test_approved_head_names_cancelled_runs_without_writing(self):
         approved = summary(MERGLBOT_REVIEW_VERDICT="approved_for_closeout", MERGLBOT_AUTONOMOUS_NEXT_ACTION="safe_to_merge",
                            MERGLBOT_ACTIONABLE_FINDINGS_COUNT="0", MERGLBOT_LOCAL_PRIMARY_ENGINE_EVIDENCE="codex:pass")
-        record, calls = self.run_main("enforce", approved)
-        self.assertEqual(record["decisions"][0]["applied"], [12])
-        self.assertIn(("POST", f"/repos/{REPO}/actions/runs/12/rerun"), calls)
+        record, calls = self.run_main(approved)
+        self.assertEqual((record["decisions"][0]["action"], record["decisions"][0]["runs"]), ("rerun", [12]))
+        self.assertFalse([call for call in calls if call[0] != "GET"])
+
+    def test_truncated_check_run_inventory_decides_nothing(self):
+        record, _ = self.run_main(summary(), truncated=(f"/repos/{REPO}/commits/{HEAD}/check-runs?filter=all", "check_runs"))
+        decision = record["decisions"][0]
+        self.assertEqual(decision["verdict"], "unbound:inventory_incomplete")
+        self.assertEqual((decision["action"], decision["runs"]), ("none", []))
+
+    def test_truncated_run_inventory_decides_nothing(self):
+        record, _ = self.run_main(summary(), truncated=(f"/repos/{REPO}/actions/runs?head_sha={HEAD}", "workflow_runs"))
+        decision = record["decisions"][0]
+        self.assertEqual((decision["action"], decision["runs"], decision["runs_inventory"]), ("none", [], "incomplete"))
 
     def test_stale_head_or_foreign_app_does_nothing(self):
-        record, calls = self.run_main("enforce", summary(), pr_head=OTHER)
+        record, calls = self.run_main(summary(), pr_head=OTHER)
         self.assertEqual(record["decisions"][0]["action"], "none")
-        self.assertFalse([call for call in calls if call[0] == "POST"])
-        record, calls = self.run_main("enforce", summary(), event_app=1)
+        record, calls = self.run_main(summary(), event_app=1)
         self.assertEqual(record.get("skipped"), "not_v6_event")
         self.assertFalse(calls)
 
+    def test_workflow_has_no_mode_input_and_no_write_path(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("inputs.mode", text)
+        self.assertNotIn('"POST"', text)
+        self.assertNotIn("actions: write", text.split("jobs:", 1)[1])
 
 
 class ApiTransportTest(unittest.TestCase):
