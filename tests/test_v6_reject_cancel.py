@@ -126,8 +126,14 @@ class PlanTests(unittest.TestCase):
 
     def test_runs_of_another_or_no_pull_request_are_never_named(self):
         runs = [wf_run(1), wf_run(2, prs=(8,)), wf_run(3, prs=()), wf_run(4, prs=(7, 8))]
-        self.assertEqual(H.plan("reject", runs, self.HEAVY, HEAD, 7), ("cancel", [1, 4]))
-        self.assertEqual(H.plan("reject", runs, self.HEAVY, HEAD, 8), ("cancel", [2, 4]))
+        self.assertEqual(H.plan("reject", runs, self.HEAVY, HEAD, 7), ("cancel", [1]))
+        self.assertEqual(H.plan("reject", runs, self.HEAVY, HEAD, 8), ("cancel", [2]))
+
+    def test_pull_ref_decides_a_shared_head(self):
+        runs = [wf_run(1, path=".github/workflows/ci.yml@refs/pull/7/merge", prs=(7, 8)),
+                wf_run(2, path=".github/workflows/ci.yml@refs/pull/8/merge", prs=(7, 8))]
+        self.assertEqual(H.plan("reject", runs, self.HEAVY, HEAD, 7), ("cancel", [1]))
+        self.assertEqual(H.plan("reject", runs, self.HEAVY, HEAD, 8), ("cancel", [2]))
 
 
 class MainTests(unittest.TestCase):
@@ -135,15 +141,18 @@ class MainTests(unittest.TestCase):
         calls = []
         responses = {
             f"/repos/{REPO}/pulls/7": {"state": "open", "head": {"sha": pr_head}},
-            f"/repos/{REPO}/commits/{HEAD}/check-runs?filter=all": {"check_runs": [v6_run(text=verdict_text)]},
-            f"/repos/{REPO}/actions/runs?head_sha={HEAD}": {"workflow_runs": [wf_run(11), wf_run(12, status="completed", conclusion="cancelled")]},
+            f"/repos/{REPO}/commits/{HEAD}/check-runs?filter=all": {"check_runs": [v6_run(text=verdict_text)], "total_count": 1},
+            f"/repos/{REPO}/actions/runs?head_sha={HEAD}": {"workflow_runs": [wf_run(11), wf_run(12, status="completed", conclusion="cancelled")], "total_count": 2},
         }
 
         def fake_api(method, path):
             calls.append((method, path))
             base = path.split("&per_page")[0].split("?per_page")[0]
             if truncated and base == truncated[0]:
-                return {truncated[1]: [{"id": n, "name": "x", "status": "completed"} for n in range(100)]}
+                if len(truncated) > 2:  # short page, larger reported total
+                    return dict(responses[base], total_count=truncated[2])
+                return {truncated[1]: [{"id": n, "name": "x", "status": "completed"} for n in range(100)],
+                        "total_count": 5000}
             return responses[base]
 
         with tempfile.TemporaryDirectory() as directory:
@@ -181,6 +190,13 @@ class MainTests(unittest.TestCase):
 
     def test_truncated_run_inventory_decides_nothing(self):
         record, _ = self.run_main(summary(), truncated=(f"/repos/{REPO}/actions/runs?head_sha={HEAD}", "workflow_runs"))
+        decision = record["decisions"][0]
+        self.assertEqual((decision["action"], decision["runs"], decision["runs_inventory"]), ("none", [], "incomplete"))
+
+    def test_short_page_below_reported_total_decides_nothing(self):
+        record, _ = self.run_main(summary(), truncated=(f"/repos/{REPO}/commits/{HEAD}/check-runs?filter=all", "check_runs", 3))
+        self.assertEqual(record["decisions"][0]["verdict"], "unbound:inventory_incomplete")
+        record, _ = self.run_main(summary(), truncated=(f"/repos/{REPO}/actions/runs?head_sha={HEAD}", "workflow_runs", 9))
         decision = record["decisions"][0]
         self.assertEqual((decision["action"], decision["runs"], decision["runs_inventory"]), ("none", [], "incomplete"))
 

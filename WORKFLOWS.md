@@ -316,12 +316,15 @@ the head is no longer rejected. Output: one `V6_REJECT_CANCEL {...}` JSON line a
   stays in gh's environment.
 - **Mode:** shadow only, no write path. A called workflow can only narrow its caller's token, so
   cancelling needs a separate write-capable workflow; that pilot is its own owner-merged change.
-- **Run selection:** a run counts only when its head SHA, `pull_request` event, workflow path
-  (ref suffix such as `@refs/pull/7/merge` stripped) and its `pull_requests` association with the
-  reviewed PR all match. Runs of another or no PR are never named.
+- **Run selection:** a run counts only when its head SHA, `pull_request` event and workflow path
+  (ref suffix such as `@refs/pull/7/merge` stripped) match and it provably belongs to the reviewed
+  PR: a `refs/pull/<N>/` ref must name that PR; without one, its `pull_requests` association must
+  be exactly that PR. Runs of another PR, of no PR or with an ambiguous shared-head association
+  are never named.
 - **Recovery and fail-closed behaviour:** a foreign publisher, pending run, foreign or unparseable
-  receipt, stale head, or a listing truncated after 10 pages (`unbound:inventory_incomplete`,
-  `runs_inventory: incomplete`) decides nothing. A failed API call fails the job; nothing has been
+  receipt, stale head, or an incomplete listing (more than 10 pages, or fewer unique rows than the
+  reported `total_count`: `unbound:inventory_incomplete`, `runs_inventory: incomplete`) decides
+  nothing. A failed API call fails the job; nothing has been
   changed, so the next V6 check run simply evaluates again.
 
 ```yaml
