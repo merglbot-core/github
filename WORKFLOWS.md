@@ -303,9 +303,10 @@ jobs:
 
 ## reusable-v6-reject-cancel.yml
 
-Cancel-on-reject for github#1123. When the V6 gate rejects the current head of a PR, the heavy
-test runs of that head no longer decide anything; this workflow cancels the ones still queued or
-running and, when the same head is later not rejected, re-runs the ones that ended cancelled.
+Shadow of cancel-on-reject for github#1123 (read only). When the V6 gate rejects the current head
+of a PR, the heavy test runs of that head no longer decide anything; this workflow records the
+ones still queued or running and, for a head that is no longer rejected, the ones that ended
+cancelled. Cancelling is a separate, write-capable workflow reviewed on its own.
 Receipt selection follows `MERGLBOT_PR_ASSISTANT_V6.md` section 3 (App 3518182 only, any active
 run = pending, newest completed by `(completed_at, id)`, bound to this PR and head); a rejection
 is `changes_required` + `fix_findings` + a positive finding count + a produced engine `fail`.
@@ -316,20 +317,17 @@ Output: one `V6_REJECT_CANCEL {...}` JSON line and a job summary per event.
   decision is read from the check-run receipt. `check_run` is not usable, because GitHub does not
   start workflows on it when the head SHA is associated with GitHub Actions (every head with
   heavy runs). Skipped jobs for other comments cost nothing.
-- **Permissions:** the job declares `actions: write`, `checks: read`, `pull-requests: read`; the
-  caller must grant them (a called workflow cannot exceed its caller). API calls go through
-  `gh api`; the job token stays in gh's environment. One run per PR at a time (`concurrency`).
-- **Modes:** `shadow` (default) logs only; `enforce` cancels or re-runs after re-reading the PR
-  head, and records `applied`, `applied_skipped: head_moved` or per-run `errors`.
+- **Permissions:** `actions: read`, `checks: read`, `pull-requests: read`, granted by the caller.
+  API calls go through `gh api`; the job token stays in gh's environment. One run per PR at a
+  time (`concurrency`). There is no write path.
 - **Run selection:** a run counts only when its head SHA, `pull_request` event and workflow path
   (ref suffix such as `@refs/pull/7/merge` stripped) match and it provably belongs to the reviewed
   PR: a `refs/pull/<N>/` ref must name that PR; without one, its `pull_requests` association must
-  be exactly that PR. Re-run only runs with `run_attempt` below 2.
+  be exactly that PR. Per workflow only the latest run on the head is considered, and only a first
+  attempt, on both the cancel and the re-run side.
 - **Recovery and fail-closed behaviour:** a foreign publisher, pending run, foreign or unparseable
-  receipt, closed PR, moved head, or an incomplete listing (more than 10 pages, or fewer unique
-  rows than the reported `total_count`) changes nothing. A cancelled run of a head that is later
-  approved is re-run by the next V6 comment; it can also be re-run by hand from the Actions tab.
-  To switch the pilot off, set the caller's `mode` to `shadow` or remove the caller.
+  receipt, closed PR, or an incomplete listing (more than 10 pages, or fewer unique rows than the
+  reported `total_count`) records no candidate runs. To switch it off, remove the caller.
 
 ```yaml
 on:
@@ -341,12 +339,11 @@ jobs:
   v6-reject-cancel:
     if: github.event.issue.pull_request && github.event.comment.performed_via_github_app.id == 3518182
     permissions:
-      actions: write
+      actions: read
       checks: read
       pull-requests: read
     uses: merglbot-core/github/.github/workflows/reusable-v6-reject-cancel.yml@<40-hex sha>
     with:
-      mode: enforce
       heavy_workflows: |
         .github/workflows/ci.yml
 ```

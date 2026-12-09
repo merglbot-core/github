@@ -101,23 +101,36 @@ class ClassifyTests(unittest.TestCase):
 
 
 class PlanTests(unittest.TestCase):
-    HEAVY = {".github/workflows/ci.yml"}
+    HEAVY = {".github/workflows/ci.yml", ".github/workflows/e2e.yml", ".github/workflows/int.yml"}
 
     def test_reject_cancels_only_active_heavy_runs_of_this_head(self):
-        runs = [wf_run(1), wf_run(2, status="queued"), wf_run(3, status="completed", conclusion="success"),
+        runs = [wf_run(1), wf_run(2, path=".github/workflows/e2e.yml", status="queued"),
+                wf_run(3, path=".github/workflows/int.yml", status="completed", conclusion="success"),
                 wf_run(4, path=".github/workflows/lint.yml"), wf_run(5, head=OTHER), wf_run(6, event="push")]
         self.assertEqual(H.plan("reject", runs, self.HEAVY, HEAD, 7), ("cancel", [1, 2]))
 
     def test_not_reject_reruns_cancelled_heavy_runs_once(self):
         runs = [wf_run(1, status="completed", conclusion="cancelled"),
-                wf_run(2, status="completed", conclusion="cancelled", attempt=2),
-                wf_run(3, status="completed", conclusion="failure"), wf_run(4)]
+                wf_run(2, path=".github/workflows/e2e.yml", status="completed", conclusion="cancelled", attempt=2),
+                wf_run(3, path=".github/workflows/int.yml", status="completed", conclusion="failure")]
         self.assertEqual(H.plan("not_reject", runs, self.HEAVY, HEAD, 7), ("rerun", [1]))
 
     def test_unbound_verdict_never_acts(self):
         runs = [wf_run(1), wf_run(2, status="completed", conclusion="cancelled")]
         for verdict in ("unbound:pending", "unbound:foreign_head", "unbound:not_current_head"):
             self.assertEqual(H.plan(verdict, runs, self.HEAVY, HEAD, 7), ("none", []))
+
+    def test_only_the_latest_run_of_each_workflow_is_named(self):
+        runs = [dict(wf_run(1, status="completed", conclusion="cancelled"), created_at="2026-12-08T10:00:00Z"),
+                dict(wf_run(2), created_at="2026-12-08T11:00:00Z")]
+        self.assertEqual(H.plan("not_reject", runs, self.HEAVY, HEAD, 7), ("rerun", []))
+        self.assertEqual(H.plan("reject", runs, self.HEAVY, HEAD, 7), ("cancel", [2]))
+
+    def test_retried_attempts_are_never_cancelled_or_rerun(self):
+        runs = [wf_run(1, attempt=2)]
+        self.assertEqual(H.plan("reject", runs, self.HEAVY, HEAD, 7), ("cancel", []))
+        runs = [wf_run(1, status="completed", conclusion="cancelled", attempt=2)]
+        self.assertEqual(H.plan("not_reject", runs, self.HEAVY, HEAD, 7), ("rerun", []))
 
     def test_ref_qualified_run_path_matches_the_bare_workflow(self):
         runs = [wf_run(1, path=".github/workflows/ci.yml@refs/pull/7/merge"),
@@ -139,21 +152,16 @@ class PlanTests(unittest.TestCase):
 class MainTests(unittest.TestCase):
     APPROVED = None
 
-    def run_main(self, verdict_text, mode="shadow", pr_heads=(HEAD,), comment_app=3518182, on_pr=True,
-                 truncated=None, post_error=None):
+    def run_main(self, verdict_text, pr_heads=(HEAD,), comment_app=3518182, on_pr=True, truncated=None):
         """Runs main() on an issue_comment event; `pr_heads` are the successive PR head reads."""
         calls, heads = [], list(pr_heads)
         responses = {
             f"/repos/{REPO}/commits/{HEAD}/check-runs?filter=all": {"check_runs": [v6_run(text=verdict_text)], "total_count": 1},
-            f"/repos/{REPO}/actions/runs?head_sha={HEAD}": {"workflow_runs": [wf_run(11), wf_run(12, status="completed", conclusion="cancelled")], "total_count": 2},
+            f"/repos/{REPO}/actions/runs?head_sha={HEAD}": {"workflow_runs": [wf_run(11), wf_run(12, path=".github/workflows/e2e.yml", status="completed", conclusion="cancelled")], "total_count": 2},
         }
 
         def fake_api(method, path):
             calls.append((method, path))
-            if method == "POST":
-                if post_error:
-                    raise H.ApiError(post_error)
-                return None
             if path == f"/repos/{REPO}/pulls/7":
                 return {"state": "open", "head": {"sha": heads.pop(0) if len(heads) > 1 else heads[0]}}
             base = path.split("&per_page")[0].split("?per_page")[0]
@@ -171,8 +179,8 @@ class MainTests(unittest.TestCase):
                 issue["pull_request"] = {"url": "x"}
             event.write_text(json.dumps({"comment": {"id": 99, "performed_via_github_app": {"id": comment_app}},
                                          "issue": issue}))
-            env = {"REPOSITORY": REPO, "MODE": mode, "EVENT_PATH": str(event),
-                   "HEAVY_WORKFLOWS": ".github/workflows/ci.yml\n", "GH_TOKEN": "x"}
+            env = {"REPOSITORY": REPO, "EVENT_PATH": str(event),
+                   "HEAVY_WORKFLOWS": ".github/workflows/ci.yml\n.github/workflows/e2e.yml\n", "GH_TOKEN": "x"}
             with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(H, "api", fake_api), \
                     mock.patch("builtins.print") as printed:
                 os.environ.pop("GITHUB_STEP_SUMMARY", None)
@@ -185,35 +193,20 @@ class MainTests(unittest.TestCase):
         return summary(MERGLBOT_REVIEW_VERDICT="approved_for_closeout", MERGLBOT_AUTONOMOUS_NEXT_ACTION="safe_to_merge",
                        MERGLBOT_ACTIONABLE_FINDINGS_COUNT="0", MERGLBOT_LOCAL_PRIMARY_ENGINE_EVIDENCE="codex:pass")
 
+    def test_approved_head_names_cancelled_runs_without_writing(self):
+        record, calls = self.run_main(self.approved())
+        decision = record["decisions"][0]
+        self.assertEqual((decision["action"], decision["runs"]), ("rerun", [12]))
+        self.assertFalse([call for call in calls if call[0] != "GET"])
+
     def test_shadow_never_writes(self):
         record, calls = self.run_main(summary())
         decision = record["decisions"][0]
-        self.assertEqual((record["mode"], decision["action"], decision["runs"], decision["applied"]),
-                         ("shadow", "cancel", [11], []))
+        self.assertEqual((record["mode"], decision["action"], decision["runs"]), ("shadow", "cancel", [11]))
         self.assertFalse([call for call in calls if call[0] != "GET"])
 
-    def test_enforce_cancels_rejected_head(self):
-        record, calls = self.run_main(summary(), mode="enforce")
-        self.assertEqual(record["decisions"][0]["applied"], [11])
-        self.assertEqual([call for call in calls if call[0] == "POST"], [("POST", f"/repos/{REPO}/actions/runs/11/cancel")])
-
-    def test_enforce_reruns_cancelled_runs_once_the_head_is_approved(self):
-        record, calls = self.run_main(self.approved(), mode="enforce")
-        self.assertEqual(record["decisions"][0]["applied"], [12])
-        self.assertEqual([call for call in calls if call[0] == "POST"], [("POST", f"/repos/{REPO}/actions/runs/12/rerun")])
-
-    def test_enforce_does_nothing_when_the_head_moved_before_acting(self):
-        record, calls = self.run_main(summary(), mode="enforce", pr_heads=(HEAD, OTHER))
-        self.assertEqual(record["decisions"][0]["applied_skipped"], "head_moved")
-        self.assertFalse([call for call in calls if call[0] == "POST"])
-
-    def test_enforce_records_api_errors(self):
-        record, _ = self.run_main(summary(), mode="enforce", post_error=409)
-        decision = record["decisions"][0]
-        self.assertEqual((decision["applied"], decision["errors"]), ([], [{"run": 11, "http_status": 409}]))
-
     def test_truncated_check_run_inventory_decides_nothing(self):
-        record, calls = self.run_main(summary(), mode="enforce",
+        record, calls = self.run_main(summary(),
                                       truncated=(f"/repos/{REPO}/commits/{HEAD}/check-runs?filter=all", "check_runs"))
         decision = record["decisions"][0]
         self.assertEqual((decision["verdict"], decision["action"], decision["runs"]),
@@ -221,7 +214,7 @@ class MainTests(unittest.TestCase):
         self.assertFalse([call for call in calls if call[0] == "POST"])
 
     def test_truncated_run_inventory_decides_nothing(self):
-        record, _ = self.run_main(summary(), mode="enforce",
+        record, _ = self.run_main(summary(),
                                   truncated=(f"/repos/{REPO}/actions/runs?head_sha={HEAD}", "workflow_runs"))
         decision = record["decisions"][0]
         self.assertEqual((decision["action"], decision["runs"], decision["runs_inventory"]), ("none", [], "incomplete"))
@@ -235,19 +228,16 @@ class MainTests(unittest.TestCase):
 
     def test_foreign_comment_or_plain_issue_does_nothing(self):
         for kwargs in ({"comment_app": 1}, {"on_pr": False}):
-            record, calls = self.run_main(summary(), mode="enforce", **kwargs)
+            record, calls = self.run_main(summary(), **kwargs)
             self.assertEqual(record.get("skipped"), "not_v6_event")
             self.assertFalse(calls)
-
-    def test_unknown_mode_does_nothing(self):
-        record, calls = self.run_main(summary(), mode="apply")
-        self.assertEqual(record.get("error"), "unknown_mode")
-        self.assertFalse(calls)
 
     def test_workflow_contract(self):
         text = WORKFLOW.read_text(encoding="utf-8")
         job = text.split("jobs:", 1)[1]
-        self.assertIn("actions: write", job)
+        self.assertNotIn("actions: write", text)
+        self.assertNotIn("inputs.mode", text)
+        self.assertIn("actions: read", job)
         self.assertIn("issue_comment:", text)
         self.assertIn("group: v6-reject-cancel-${{ github.event.issue.number }}", job)
 

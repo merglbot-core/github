@@ -2,9 +2,9 @@
 #
 # Purpose: when the V6 review gate rejects the current head of a pull request, the heavy test
 # workflows of that head no longer decide anything (the author pushes a fix, which runs them
-# again). For a rejected current head this workflow cancels the heavy runs that are still queued
-# or running; when the same head is later not rejected, it re-runs the heavy runs of that head
-# that ended cancelled. The final head of a pull request is never delayed: tests start at once.
+# again). This shadow workflow records, for a rejected current head, the heavy runs that are
+# still queued or running, and for a head that is no longer rejected, the heavy runs that ended
+# cancelled. It never writes: cancelling is a separate, write-capable workflow (github#1123).
 #
 # Trigger: the comment the V6 gate (App 3518182) posts on the pull request with every receipt.
 # `check_run` cannot be used: GitHub does not start workflows on it when the head SHA is
@@ -12,11 +12,7 @@
 # from an App is delivered. The comment is only a prompt to read; the decision comes from the
 # check-run receipt, never from the comment text.
 #
-# Modes (input `mode`):
-#   shadow  (default) - logs one `V6_REJECT_CANCEL {...}` JSON line and a job summary, no writes.
-#   enforce           - additionally cancels / re-runs, after re-reading the PR head.
-# The job declares `actions: write`, so the caller must grant it in either mode (a called
-# workflow cannot exceed its caller's grant); shadow never uses it.
+# Output: one `V6_REJECT_CANCEL {...}` JSON line and a job summary per event. Read-only token.
 #
 # Receipt selection follows MERGLBOT_PR_ASSISTANT_V6.md section 3: every check run named
 # "Merglbot PR Assistant v6" on the head must come from App 3518182 (else publisher_mismatch,
@@ -33,12 +29,11 @@
 #     v6-reject-cancel:
 #       if: github.event.issue.pull_request && github.event.comment.performed_via_github_app.id == 3518182
 #       permissions:
-#         actions: write
+#         actions: read
 #         checks: read
 #         pull-requests: read
 #       uses: merglbot-core/github/.github/workflows/reusable-v6-reject-cancel.yml@<40-hex sha>
 #       with:
-#         mode: enforce
 #         heavy_workflows: |
 #           .github/workflows/ci.yml
 
@@ -51,11 +46,6 @@ on:
         description: 'Newline-separated workflow paths (.github/workflows/<file>) whose runs may be cancelled on a rejected head'
         required: true
         type: string
-      mode:
-        description: 'shadow (log only) or enforce (cancel and re-run)'
-        required: false
-        type: string
-        default: 'shadow'
 
 permissions:
   contents: read
@@ -69,7 +59,7 @@ jobs:
       group: v6-reject-cancel-${{ github.event.issue.number }}
       cancel-in-progress: false
     permissions:
-      actions: write
+      actions: read
       checks: read
       pull-requests: read
     steps:
@@ -78,7 +68,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           HEAVY_WORKFLOWS: ${{ inputs.heavy_workflows }}
-          MODE: ${{ inputs.mode }}
           EVENT_PATH: ${{ github.event_path }}
         run: |
           python3 -I - <<'PY'
@@ -93,7 +82,7 @@ jobs:
           V6_APP_ID = 3518182
           ACTIVE = {"queued", "in_progress", "waiting", "pending", "requested"}
           MARKER = re.compile(r"<!--\s*(MERGLBOT_[A-Z0-9_]+):\s*(.*?)\s*-->")
-          MAX_RERUN_ATTEMPT = 2  # never re-run a run that was already re-run once
+          MAX_RERUN_ATTEMPT = 2  # only first attempts are named, on both sides
 
           def markers(summary):
               found = {}
@@ -167,12 +156,19 @@ jobs:
                      if run.get("head_sha") == head_sha and run.get("event") == "pull_request"
                      and workflow_path(run) in heavy
                      and belongs_to(run, pr_number)]
+              # One eligibility rule on both sides: only the latest run of each workflow on this head,
+              # and only a first attempt, so a recovered run is never cancelled again (and never stranded).
+              latest = {}
+              for run in own:
+                  wf_name = workflow_path(run)
+                  if wf_name not in latest or (run.get("created_at") or "", run["id"]) > (latest[wf_name].get("created_at") or "", latest[wf_name]["id"]):
+                      latest[wf_name] = run
+              eligible = [run for run in latest.values() if int(run.get("run_attempt") or 1) < MAX_RERUN_ATTEMPT]
               if verdict == "reject":
-                  return "cancel", sorted(run["id"] for run in own if run.get("status") in ACTIVE)
+                  return "cancel", sorted(run["id"] for run in eligible if run.get("status") in ACTIVE)
               if verdict == "not_reject":
-                  return "rerun", sorted(run["id"] for run in own
-                                         if run.get("status") == "completed" and run.get("conclusion") == "cancelled"
-                                         and int(run.get("run_attempt") or 1) < MAX_RERUN_ATTEMPT)
+                  return "rerun", sorted(run["id"] for run in eligible
+                                         if run.get("status") == "completed" and run.get("conclusion") == "cancelled")
               return "none", []
 
           class ApiError(Exception):
@@ -213,15 +209,13 @@ jobs:
                   page += 1
 
           def main():
-              repository, mode = os.environ["REPOSITORY"], os.environ.get("MODE") or "shadow"
+              repository = os.environ["REPOSITORY"]
               heavy = {line.strip() for line in os.environ.get("HEAVY_WORKFLOWS", "").splitlines() if line.strip()}
               with open(os.environ["EVENT_PATH"], encoding="utf-8") as handle:
                   event = json.load(handle)
               comment, issue = event.get("comment") or {}, event.get("issue") or {}
-              record = {"repository": repository, "mode": mode, "trigger_comment": comment.get("id"), "decisions": []}
-              if mode not in {"shadow", "enforce"}:
-                  record["error"] = "unknown_mode"
-              elif (comment.get("performed_via_github_app") or {}).get("id") != V6_APP_ID or not issue.get("pull_request"):
+              record = {"repository": repository, "mode": "shadow", "trigger_comment": comment.get("id"), "decisions": []}
+              if (comment.get("performed_via_github_app") or {}).get("id") != V6_APP_ID or not issue.get("pull_request"):
                   record["skipped"] = "not_v6_event"
               else:
                   number = issue["number"]
@@ -231,18 +225,18 @@ jobs:
                   head_sha = (pull.get("head") or {}).get("sha")
                   record["head_sha"] = head_sha
                   if pull.get("state") != "open" or not head_sha:
-                      decision.update(verdict="unbound:not_open", action="none", runs=[], applied=[])
+                      decision.update(verdict="unbound:not_open", action="none", runs=[])
                   else:
-                      decide(decision, repository, number, head_sha, heavy, mode)
+                      decide(decision, repository, number, head_sha, heavy)
               print("V6_REJECT_CANCEL " + json.dumps(record, sort_keys=True))
               summary = os.environ.get("GITHUB_STEP_SUMMARY")
               if summary:
                   with open(summary, "a", encoding="utf-8") as handle:
-                      handle.write("### V6 reject-cancel (" + mode + ")\n\n```json\n" + json.dumps(record, indent=2, sort_keys=True) + "\n```\n")
+                      handle.write("### V6 reject-cancel (shadow)\n\n```json\n" + json.dumps(record, indent=2, sort_keys=True) + "\n```\n")
               return 0
 
-          def decide(decision, repository, number, head_sha, heavy, mode):
-              """Fill `decision` for one pull request head; acts only in enforce mode."""
+          def decide(decision, repository, number, head_sha, heavy):
+              """Fill `decision` for one pull request head (read only)."""
               try:
                   check_runs = paged(f"/repos/{repository}/commits/{head_sha}/check-runs?filter=all", "check_runs")
                   reason, receipt = select_receipt(check_runs)
@@ -254,22 +248,10 @@ jobs:
               try:
                   runs = paged(f"/repos/{repository}/actions/runs?head_sha={head_sha}", "workflow_runs")
               except InventoryIncomplete:
-                  decision.update(action="none", runs=[], applied=[], runs_inventory="incomplete")
+                  decision.update(action="none", runs=[], runs_inventory="incomplete")
                   return
               action, ids = plan(decision["verdict"], runs, heavy, head_sha, number)
-              decision.update(action=action, runs=ids, applied=[])
-              if mode != "enforce" or not ids:
-                  return
-              # Re-read the head right before acting; a newer head makes this moot.
-              if (api("GET", f"/repos/{repository}/pulls/{number}").get("head") or {}).get("sha") != head_sha:
-                  decision["applied_skipped"] = "head_moved"
-                  return
-              for run_id in ids:
-                  try:
-                      api("POST", f"/repos/{repository}/actions/runs/{run_id}/{action}")
-                      decision["applied"].append(run_id)
-                  except ApiError as exc:
-                      decision.setdefault("errors", []).append({"run": run_id, "http_status": exc.code})
+              decision.update(action=action, runs=ids)
 
           if __name__ == "__main__":
               sys.exit(main())
