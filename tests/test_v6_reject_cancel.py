@@ -172,5 +172,39 @@ class MainTests(unittest.TestCase):
         self.assertFalse(calls)
 
 
+
+class ApiTransportTest(unittest.TestCase):
+    """The handler talks to GitHub only through `gh api`; the token stays in gh's environment."""
+
+    def run_api(self, returncode, stdout="", stderr=""):
+        done = types.SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+        with mock.patch.object(H.subprocess, "run", return_value=done) as run:
+            try:
+                return H.api("POST", "/repos/o/r/actions/runs/5/cancel"), run.call_args
+            except H.ApiError as exc:
+                return exc, run.call_args
+
+    def test_success_parses_json_and_passes_no_token(self):
+        result, call = self.run_api(0, stdout='{"ok": true}')
+        self.assertEqual(result, {"ok": True})
+        argv = call.args[0]
+        self.assertEqual(argv[:4], ["gh", "api", "-X", "POST"])
+        self.assertEqual(argv[-1], "repos/o/r/actions/runs/5/cancel")
+        self.assertFalse(any("Authorization" in part or "Bearer" in part for part in argv))
+
+    def test_empty_body_is_none(self):
+        result, _ = self.run_api(0, stdout="")
+        self.assertIsNone(result)
+
+    def test_failure_carries_http_status(self):
+        error, _ = self.run_api(1, stderr="gh: Conflict (HTTP 409)")
+        self.assertIsInstance(error, H.ApiError)
+        self.assertEqual(error.code, 409)
+
+    def test_failure_without_status_is_none(self):
+        error, _ = self.run_api(1, stderr="network down")
+        self.assertIsNone(error.code)
+
+
 if __name__ == "__main__":
     unittest.main()

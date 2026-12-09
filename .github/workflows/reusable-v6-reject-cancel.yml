@@ -71,7 +71,6 @@ jobs:
           HEAVY_WORKFLOWS: ${{ inputs.heavy_workflows }}
           MODE: ${{ inputs.mode }}
           EVENT_PATH: ${{ github.event_path }}
-          API_URL: ${{ github.api_url }}
         run: |
           python3 -I - <<'PY'
           # BEGIN v6_reject_cancel
@@ -79,8 +78,7 @@ jobs:
           import os
           import re
           import sys
-          import urllib.error
-          import urllib.request
+          import subprocess
 
           V6_NAME = "Merglbot PR Assistant v6"
           V6_APP_ID = 3518182
@@ -142,13 +140,21 @@ jobs:
                                          and int(run.get("run_attempt") or 1) < MAX_RERUN_ATTEMPT)
               return "none", []
 
+          class ApiError(Exception):
+              def __init__(self, code):
+                  super().__init__(code)
+                  self.code = code
+
           def api(method, path):
-              request = urllib.request.Request(os.environ["API_URL"] + path, method=method, headers={
-                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
-                  "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
-              with urllib.request.urlopen(request, timeout=20) as response:
-                  body = response.read()
-                  return json.loads(body) if body else None
+              # gh reads GH_TOKEN from the environment; the token never enters this script.
+              result = subprocess.run(
+                  ["gh", "api", "-X", method, "-H", "Accept: application/vnd.github+json",
+                   "-H", "X-GitHub-Api-Version: 2022-11-28", path.lstrip("/")],
+                  capture_output=True, text=True, timeout=30, check=False)
+              if result.returncode != 0:
+                  status = re.search(r"HTTP (\d{3})", result.stderr or "")
+                  raise ApiError(int(status.group(1)) if status else None)
+              return json.loads(result.stdout) if result.stdout.strip() else None
 
           def paged(path, key):
               items, page = [], 1
@@ -200,7 +206,7 @@ jobs:
                                   try:
                                       api("POST", f"/repos/{repository}/actions/runs/{run_id}/{suffix}")
                                       decision["applied"].append(run_id)
-                                  except urllib.error.HTTPError as exc:
+                                  except ApiError as exc:
                                       decision.setdefault("errors", []).append({"run": run_id, "http_status": exc.code})
                       record["decisions"].append(decision)
               print("V6_REJECT_CANCEL " + json.dumps(record, sort_keys=True))
