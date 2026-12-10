@@ -355,19 +355,26 @@ never needs `actions: write`. It cancels the heavy runs of a PR head that V6 rej
 them when the head is no longer rejected. Output: one `V6_REJECT_CANCEL_ENFORCE {...}` JSON line
 and a job summary per event.
 
-- **Cancel** only on a positive, bound rejection of the current head, and only from the gate's
-  PR comment. **Re-run** on any other verdict (approval, unbound, check-only receipt, pending
-  review), since re-running costs minutes only. Reconciliation never cancels.
+- **Cancel** only on a positive, bound rejection of the current head, only a first attempt, and
+  only from the gate's PR comment. **Re-run** on any other verdict (approval, unbound, check-only
+  receipt, pending review): the latest cancelled attempt of each heavy workflow, up to the third
+  attempt. A restored run is never a first attempt, so it is never cancelled again. Reconciliation
+  never cancels.
 - **Before every write** the whole decision is read again: PR head, paginated receipt selection
   and classification, paginated run inventory, run status and first attempt. A write is sent only
-  while the fresh decision names the same head, action and run. A write is never re-sent; after
-  an ambiguous response the run is re-read and the outcome recorded.
+  while the fresh decision names the same head, action and run and a direct read of the run still
+  shows the planned state. The receipt is read after the run inventory and the head is read
+  again after the receipt. A write is never re-sent: a definite refusal (4xx) fails; after an
+  ambiguous response (no status, 5xx) the run is re-read and only a visible outcome counts.
 - **Triggers:** `issue_comment` `created` by App 3518182 (decide and act); `workflow_run`
   `completed` with conclusion `cancelled` of a heavy workflow (reconcile that PR, catching a
-  cancel that landed after an approval); `schedule` (reconcile all open PRs, catching an approval
-  published only as a check run, which fires no event).
+  cancel that landed after an approval); `schedule` (reconcile every PR with a heavy run cancelled
+  in the last 14 days, catching an approval published only as a check run, which fires no event).
+  Concurrency is keyed by event and scope (one PR, the PR(s) of one cancelled run, or the sweep),
+  so a pending run is only replaced by one that covers the same PRs.
 - **Permissions:** `actions: write`, `checks: read`, `pull-requests: read`, granted by the caller.
-- **Failure:** an API error or a write that did not land fails the job (red).
+- **Failure:** a write that did not land, a PR that could not be evaluated, or an incomplete
+  listing fails the job (red). In a sweep the other PRs are still handled.
 - **Known cost:** a heavy run cancelled by hand on a head that is not rejected is re-run too.
 - **Rollback:** point the caller back to `reusable-v6-reject-cancel.yml` (or remove it). Re-run
   any run it cancelled on a head that is no longer rejected from the Actions UI; until the switch,

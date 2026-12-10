@@ -70,6 +70,7 @@ class FakeGitHub:
     def __init__(self, receipts, runs, head=HEAD, pulls=(7,)):
         self.receipts, self.runs, self.head, self.pulls = receipts, runs, head, list(pulls)
         self.calls, self.hooks, self.post_errors, self.receipt_total = [], [], {}, None
+        self.sweep_total, self.missing_pulls = None, set()
 
     def api(self, method, path):
         self.calls.append((method, path))
@@ -87,9 +88,12 @@ class FakeGitHub:
             self.apply(run_id, path)
             return None
         if re.fullmatch(rf"/repos/{REPO}/pulls/\d+", path):
+            if int(path.rsplit("/", 1)[1]) in self.missing_pulls:
+                raise E.ApiError(404)
             return {"state": "open", "head": {"sha": self.head}}
-        if path.startswith(f"/repos/{REPO}/pulls?state=open"):
-            return [{"number": n} for n in self.pulls]
+        if "/actions/runs?status=cancelled" in path:
+            cancelled = [run for run in self.runs if run.get("conclusion") == "cancelled"]
+            return {"workflow_runs": cancelled, "total_count": self.sweep_total or len(cancelled)}
         if "/check-runs" in path:
             return {"check_runs": self.receipts, "total_count": self.receipt_total or len(self.receipts)}
         if "/actions/runs?head_sha=" in path:
@@ -160,7 +164,7 @@ class EnforceTests(unittest.TestCase):
         self.assertEqual((code, gh.writes()), (0, [CANCEL_11, CANCEL_12]))
         # Every write is preceded by its own read of the PR head.
         reads_before = [i for i, call in enumerate(gh.calls) if call == ("GET", f"/repos/{REPO}/pulls/7")]
-        self.assertEqual(len(reads_before), 3)
+        self.assertEqual(len(reads_before), 6)  # 2 per evaluation: before and after the receipt
 
     def test_approval_between_two_cancels_stops_the_second(self):
         gh = FakeGitHub([v6_run()], [wf_run(11), wf_run(12, path=".github/workflows/e2e.yml")])
@@ -188,7 +192,9 @@ class EnforceTests(unittest.TestCase):
         gh = FakeGitHub([v6_run()], [wf_run(11)])
         gh.receipt_total = 5  # a short page below the reported total
         code, record = run_main(gh)
-        self.assertEqual((code, gh.writes(), record["decisions"][0]["action"]), (0, [], "none"))
+        # Nothing is written, and the unresolved listing turns the job red.
+        self.assertEqual((code, gh.writes(), record["decisions"][0]["action"]), (1, [], "none"))
+        self.assertEqual(record["failed"], [{"pr": 7, "reason": "inventory_incomplete"}])
 
     def test_ambiguous_write_is_never_resent(self):
         for lands, expected_code in ((True, 0), (False, 1)):
@@ -200,23 +206,51 @@ class EnforceTests(unittest.TestCase):
                 self.assertEqual(len(record["applied" if lands else "failed"]), 1)
 
     def test_edited_or_foreign_comment_does_nothing(self):
+        # A valid PR object in both, so each case isolates its own guard (action, App id).
         for event in ({"action": "edited", "comment": {"performed_via_github_app": {"id": 3518182}},
-                       "issue": {"number": 7, "pull_request": {}}},
+                       "issue": {"number": 7, "pull_request": {"url": "x"}}},
                       {"action": "created", "comment": {"performed_via_github_app": {"id": 1}},
-                       "issue": {"number": 7, "pull_request": {}}}):
+                       "issue": {"number": 7, "pull_request": {"url": "x"}}}):
             gh = FakeGitHub([v6_run()], [wf_run(11)])
             code, record = run_main(gh, event=event)
             self.assertEqual((code, record.get("ignored"), gh.calls), (0, "not_v6_event", []))
 
-    def test_api_error_fails_red(self):
+    def test_definite_refusal_is_red_even_if_the_run_ended(self):
         gh = FakeGitHub([v6_run()], [wf_run(11)])
-        gh.post_errors[CANCEL_11] = (403, False)
+        gh.post_errors[CANCEL_11] = (403, True)
         code, record = run_main(gh)
-        self.assertEqual(code, 1)
+        self.assertEqual((code, record["applied"], len(record["failed"])), (1, [], 1))
+
+    def test_run_restarted_after_the_fresh_decision_is_not_cancelled(self):
+        gh = FakeGitHub([v6_run()], [wf_run(11)])
+        gh.hooks.append((lambda m, p, g: p == f"/repos/{REPO}/actions/runs/11" and m == "GET",
+                         lambda g: g.runs[0].update(run_attempt=2)))
+        code, record = run_main(gh)
+        self.assertEqual((code, gh.writes(), record["skipped"][0]["reason"]), (0, [], "run_changed"))
 
 
 class ReconcileTests(unittest.TestCase):
     CANCELLED = dict(path=".github/workflows/e2e.yml", status="completed", conclusion="cancelled")
+
+    def test_one_failing_pr_does_not_stop_the_sweep(self):
+        gh = FakeGitHub([v6_run(text=summary(**APPROVED))],
+                        [wf_run(13, **self.CANCELLED), wf_run(14, pr=8, **self.CANCELLED)])
+        gh.missing_pulls.add(7)
+        code, record = run_main(gh, "schedule", {})
+        self.assertEqual((code, gh.writes()), (1, [f"/repos/{REPO}/actions/runs/14/rerun"]))
+        self.assertEqual(record["failed"], [{"pr": 7, "reason": "api_error", "http_status": 404}])
+
+    def test_incomplete_sweep_listing_is_red(self):
+        gh = FakeGitHub([v6_run(text=summary(**APPROVED))], [wf_run(13, **self.CANCELLED)])
+        gh.sweep_total = 500
+        code, record = run_main(gh, "schedule", {})
+        self.assertEqual((code, gh.writes()), (1, []))
+
+    def test_restored_run_cancelled_again_is_restored_up_to_the_cap(self):
+        for attempt, writes in ((2, [RERUN_13]), (3, [])):
+            gh = FakeGitHub([v6_run(text=summary(**APPROVED))], [wf_run(13, attempt=attempt, **self.CANCELLED)])
+            code, record = run_main(gh, "schedule", {})
+            self.assertEqual(gh.writes(), writes)
 
     def test_check_only_approval_is_recovered_by_schedule(self):
         gh = FakeGitHub([v6_run(text=summary(MERGLBOT_MARKER_STATUS="check_only_receipt", **APPROVED))],
@@ -235,6 +269,18 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual((code, gh.writes()), (0, [RERUN_13]))
 
 
+class PagedTests(unittest.TestCase):
+    def test_full_last_page_matching_the_total_is_complete(self):
+        rows = [{"id": n} for n in range(100)]
+        with mock.patch.object(E, "read", lambda _p: {"workflow_runs": rows, "total_count": 100}):
+            self.assertEqual(len(E.paged("/x", "workflow_runs")), 100)
+
+    def test_short_page_below_the_total_is_incomplete(self):
+        with mock.patch.object(E, "read", lambda _p: {"workflow_runs": [{"id": 1}], "total_count": 2}):
+            with self.assertRaises(E.InventoryIncomplete):
+                E.paged("/x", "workflow_runs")
+
+
 class TransportTests(unittest.TestCase):
     def test_timeout_is_a_transient_error(self):
         with mock.patch.object(E.subprocess, "run", side_effect=subprocess.TimeoutExpired("gh", 30)):
@@ -249,6 +295,10 @@ class ContractTests(unittest.TestCase):
         text = ENFORCE.read_text(encoding="utf-8")
         self.assertIn("actions: write", text.split("\njobs:\n", 1)[1])
         self.assertIn("types: [created]", text)
+        group = text.split("group: >-", 1)[1].split("cancel-in-progress", 1)[0]
+        for key in ("github.event_name", "github.event.issue.number",
+                    "github.event.workflow_run.pull_requests[0].number", "'sweep'"):
+            self.assertIn(key, group)
         self.assertNotIn("secrets.", text)
         self.assertNotIn("github.event_path", text)
 
