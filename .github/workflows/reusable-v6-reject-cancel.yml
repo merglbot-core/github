@@ -2,16 +2,9 @@
 #
 # Purpose: when the V6 review gate rejects the current head of a pull request, the heavy test
 # workflows of that head no longer decide anything (the author pushes a fix, which runs them
-# again). For a rejected current head it names the heavy runs that are still queued or running;
-# for a head that is no longer rejected, the heavy runs that ended cancelled.
-#
-# Modes (input `mode`):
-#   shadow  (default) - job `decide` only, read-only token; logs one `V6_REJECT_CANCEL {...}` line.
-#   enforce           - job `enforce` (actions: write) then cancels / re-runs what `decide` named,
-#                       after re-reading the PR head and the receipt selection; it acts only when
-#                       nothing changed since the decision. The caller grants actions: write.
-# A receipt published only as a check run (its PR comment failed) fires no event; enforce then
-# does nothing, so the gap can only under-cancel, never cancel a head that is not rejected.
+# again). This shadow workflow records, for a rejected current head, the heavy runs that are
+# still queued or running, and for a head that is no longer rejected, the heavy runs that ended
+# cancelled. It never writes: cancelling is a separate, write-capable workflow (github#1123).
 #
 # Trigger: the comment the V6 gate (App 3518182) posts on the pull request with every receipt.
 # `check_run` cannot be used: GitHub does not start workflows on it when the head SHA is
@@ -33,7 +26,7 @@
 #   permissions:
 #     contents: read
 #   jobs:
-#     v6-reject-cancel:   # enforce: grant actions: write instead of read and pass mode: enforce
+#     v6-reject-cancel:
 #       if: github.event.issue.pull_request && github.event.comment.performed_via_github_app.id == 3518182
 #       permissions:
 #         actions: read
@@ -53,40 +46,28 @@ on:
         description: 'Newline-separated workflow paths (.github/workflows/<file>) whose runs may be cancelled on a rejected head'
         required: true
         type: string
-      mode:
-        description: 'shadow (log only, default) or enforce (cancel / re-run)'
-        required: false
-        type: string
-        default: 'shadow'
 
 permissions:
   contents: read
-
-# One handler per pull request at a time, across both jobs: a cancel finishes (runs terminal)
-# before the next receipt is judged, so an approval never meets a half-cancelled run.
-concurrency:
-  group: v6-reject-cancel-${{ github.event.issue.number }}
-  cancel-in-progress: false
 
 jobs:
   decide:
     name: v6-reject-cancel
     runs-on: ubuntu-24.04
     timeout-minutes: 3
-    outputs:
-      plan: ${{ steps.decide.outputs.plan }}
+    concurrency:
+      group: v6-reject-cancel-${{ github.event.issue.number }}
+      cancel-in-progress: false
     permissions:
       actions: read
       checks: read
       pull-requests: read
     steps:
       - name: Read V6 receipt and decide
-        id: decide
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           HEAVY_WORKFLOWS: ${{ inputs.heavy_workflows }}
-          MODE: ${{ inputs.mode }}
         run: |
           python3 -I - <<'PY'
           # BEGIN v6_reject_cancel
@@ -233,14 +214,8 @@ jobs:
               with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as handle:
                   event = json.load(handle)
               comment, issue = event.get("comment") or {}, event.get("issue") or {}
-              mode = os.environ.get("MODE") or "shadow"
-              record = {"repository": repository, "mode": mode, "trigger_comment": comment.get("id"), "decisions": []}
-              if mode not in {"shadow", "enforce"}:
-                  record["skipped"] = "unknown_mode"
-              elif (event.get("action") != "created"
-                    or (comment.get("performed_via_github_app") or {}).get("id") != V6_APP_ID
-                    or not issue.get("pull_request")):
-                  # Only a new comment by the gate App counts; an edit keeps the App as author.
+              record = {"repository": repository, "mode": "shadow", "trigger_comment": comment.get("id"), "decisions": []}
+              if (comment.get("performed_via_github_app") or {}).get("id") != V6_APP_ID or not issue.get("pull_request"):
                   record["skipped"] = "not_v6_event"
               else:
                   number = issue["number"]
@@ -257,16 +232,7 @@ jobs:
               summary = os.environ.get("GITHUB_STEP_SUMMARY")
               if summary:
                   with open(summary, "a", encoding="utf-8") as handle:
-                      handle.write("### V6 reject-cancel (" + mode + ")\n\n```json\n" + json.dumps(record, indent=2, sort_keys=True) + "\n```\n")
-              plan_out = {}
-              decision = (record["decisions"] or [{}])[0]
-              if mode == "enforce" and decision.get("action") in {"cancel", "rerun"} and decision.get("runs"):
-                  plan_out = {"pr": decision["pr"], "head_sha": record["head_sha"], "receipt": decision["receipt"],
-                              "action": decision["action"], "runs": decision["runs"]}
-              output = os.environ.get("GITHUB_OUTPUT")
-              if output:
-                  with open(output, "a", encoding="utf-8") as handle:
-                      handle.write("plan=" + json.dumps(plan_out, sort_keys=True) + "\n")
+                      handle.write("### V6 reject-cancel (shadow)\n\n```json\n" + json.dumps(record, indent=2, sort_keys=True) + "\n```\n")
               return 0
 
           def decide(decision, repository, number, head_sha, heavy):
@@ -290,151 +256,4 @@ jobs:
           if __name__ == "__main__":
               sys.exit(main())
           # END v6_reject_cancel
-          PY
-
-  enforce:
-    name: v6-reject-cancel-enforce
-    needs: decide
-    if: inputs.mode == 'enforce' && needs.decide.outputs.plan != '{}' && needs.decide.outputs.plan != ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 6
-    permissions:
-      actions: write
-      checks: read
-      pull-requests: read
-    steps:
-      - name: Re-check and act
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          PLAN: ${{ needs.decide.outputs.plan }}
-        run: |
-          python3 -I - <<'PY'
-          # BEGIN v6_reject_cancel_enforce
-          import json
-          import os
-          import re
-          import sys
-          import subprocess
-          import time
-
-          V6_NAME = "Merglbot PR Assistant v6"
-          V6_APP_ID = 3518182
-          ACTIVE = {"queued", "in_progress", "waiting", "pending", "requested"}
-          TRANSIENT = {None, 429, 500, 502, 503, 504}
-          SETTLE_SECONDS = 150
-          SLEEP = time.sleep
-
-          class ApiError(Exception):
-              def __init__(self, code):
-                  super().__init__(code)
-                  self.code = code
-
-          def api(method, path):
-              # gh reads GH_TOKEN from the environment; the token never enters this script.
-              result = subprocess.run(
-                  ["gh", "api", "-X", method, "-H", "Accept: application/vnd.github+json",
-                   "-H", "X-GitHub-Api-Version: 2022-11-28", path.lstrip("/")],
-                  capture_output=True, text=True, timeout=30, check=False)
-              if result.returncode != 0:
-                  status = re.search(r"HTTP (\d{3})", result.stderr or "")
-                  raise ApiError(int(status.group(1)) if status else None)
-              return json.loads(result.stdout) if result.stdout.strip() else None
-
-          def call(method, path, attempts=3):
-              """API call with bounded retries on transient errors (no status, 429, 5xx)."""
-              for attempt in range(attempts):
-                  try:
-                      return api(method, path)
-                  except ApiError as exc:
-                      if exc.code not in TRANSIENT or attempt == attempts - 1:
-                          raise
-                      SLEEP(2 * (attempt + 1))
-
-          def unchanged(repository, plan):
-              """None when the PR head and the selected receipt are as decided, else the reason."""
-              pull = call("GET", f"/repos/{repository}/pulls/{plan['pr']}")
-              if pull.get("state") != "open":
-                  return "pr_not_open"
-              if (pull.get("head") or {}).get("sha") != plan["head_sha"]:
-                  return "head_moved"
-              data = call("GET", f"/repos/{repository}/commits/{plan['head_sha']}/check-runs?filter=all&per_page=100")
-              named = [run for run in data.get("check_runs") or [] if run.get("name") == V6_NAME]
-              if data.get("total_count", 0) > 100:
-                  return "inventory_incomplete"
-              if not named or any((run.get("app") or {}).get("id") != V6_APP_ID for run in named):
-                  return "receipt_changed"
-              if any(run.get("status") != "completed" for run in named):
-                  return "receipt_pending"
-              newest = max((run.get("completed_at") or "", run["id"]) for run in named)
-              return None if newest[1] == plan["receipt"] else "receipt_changed"
-
-          def settle(repository, run_id):
-              """Waits (bounded) until a run is terminal; returns the run or None on timeout."""
-              for _poll in range(SETTLE_SECONDS // 10 + 1):
-                  run = call("GET", f"/repos/{repository}/actions/runs/{run_id}")
-                  if run.get("status") not in ACTIVE:
-                      return run
-                  SLEEP(10)
-              return None
-
-          def act(repository, plan, record):
-              reason = unchanged(repository, plan)
-              if reason:
-                  record["skipped"] = reason
-                  return True
-              for run_id in plan["runs"]:
-                  if plan["action"] == "cancel":
-                      run = call("GET", f"/repos/{repository}/actions/runs/{run_id}")
-                      if run.get("status") in ACTIVE:
-                          call("POST", f"/repos/{repository}/actions/runs/{run_id}/cancel")
-                      # Wait until the cancel lands, so the next receipt never meets a cancelling run.
-                      if settle(repository, run_id) is None:
-                          record["unsettled"].append(run_id)
-                          continue
-                      record["applied"].append(run_id)
-                  else:
-                      run = settle(repository, run_id)
-                      if run is None:
-                          record["unsettled"].append(run_id)
-                          continue
-                      if run.get("conclusion") != "cancelled" or int(run.get("run_attempt") or 1) >= 2:
-                          record["not_eligible"].append(run_id)
-                          continue
-                      # Re-check right before the write: the head or the receipt may have moved.
-                      reason = unchanged(repository, plan)
-                      if reason:
-                          record["skipped"] = reason
-                          return True
-                      call("POST", f"/repos/{repository}/actions/runs/{run_id}/rerun")
-                      record["applied"].append(run_id)
-              return not record["unsettled"]
-
-          def main():
-              repository = os.environ["REPOSITORY"]
-              plan = json.loads(os.environ.get("PLAN") or "{}")
-              record = {"repository": repository, "mode": "enforce", "plan": plan,
-                        "applied": [], "unsettled": [], "not_eligible": []}
-              ok = False
-              try:
-                  if plan.get("action") not in {"cancel", "rerun"} or not plan.get("runs"):
-                      record["skipped"] = "empty_plan"
-                      ok = True
-                  else:
-                      ok = act(repository, plan, record)
-              except ApiError as exc:
-                  record["error"] = {"http_status": exc.code}
-              finally:
-                  print("V6_REJECT_CANCEL_ENFORCE " + json.dumps(record, sort_keys=True))
-                  summary = os.environ.get("GITHUB_STEP_SUMMARY")
-                  if summary:
-                      with open(summary, "a", encoding="utf-8") as handle:
-                          handle.write("### V6 reject-cancel (enforce)\n\n```json\n"
-                                       + json.dumps(record, indent=2, sort_keys=True) + "\n```\n")
-              # A planned action left unapplied fails the job loudly instead of passing green.
-              return 0 if ok else 1
-
-          if __name__ == "__main__":
-              sys.exit(main())
-          # END v6_reject_cancel_enforce
           PY
