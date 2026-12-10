@@ -19,16 +19,17 @@ HEAD = "a" * 40
 OTHER = "b" * 40
 
 
-def load_handler():
+def load_handler(block="v6_reject_cancel"):
     text = WORKFLOW.read_text(encoding="utf-8")
-    start = text.rindex("\n", 0, text.index("# BEGIN v6_reject_cancel")) + 1
-    end = text.index("# END v6_reject_cancel")
-    module = types.ModuleType("v6_reject_cancel")
+    start = text.rindex("\n", 0, text.index(f"# BEGIN {block}\n")) + 1
+    end = text.index(f"# END {block}\n")
+    module = types.ModuleType(block)
     exec(compile(textwrap.dedent(text[start:end]), str(WORKFLOW), "exec"), module.__dict__)
     return module
 
 
 H = load_handler()
+E = load_handler("v6_reject_cancel_enforce")
 
 
 def summary(**overrides):
@@ -152,7 +153,8 @@ class PlanTests(unittest.TestCase):
 class MainTests(unittest.TestCase):
     APPROVED = None
 
-    def run_main(self, verdict_text, pr_heads=(HEAD,), comment_app=3518182, on_pr=True, truncated=None):
+    def run_main(self, verdict_text, pr_heads=(HEAD,), comment_app=3518182, on_pr=True, truncated=None,
+                 action="created", mode=None, outputs=None):
         """Runs main() on an issue_comment event; `pr_heads` are the successive PR head reads."""
         calls, heads = [], list(pr_heads)
         responses = {
@@ -177,14 +179,22 @@ class MainTests(unittest.TestCase):
             issue = {"number": 7}
             if on_pr:
                 issue["pull_request"] = {"url": "x"}
-            event.write_text(json.dumps({"comment": {"id": 99, "performed_via_github_app": {"id": comment_app}},
+            event.write_text(json.dumps({"action": action,
+                                         "comment": {"id": 99, "performed_via_github_app": {"id": comment_app}},
                                          "issue": issue}))
-            env = {"REPOSITORY": REPO, "GITHUB_EVENT_PATH": str(event),
+            output = Path(directory) / "output"
+            env = {"REPOSITORY": REPO, "GITHUB_EVENT_PATH": str(event), "GITHUB_OUTPUT": str(output),
                    "HEAVY_WORKFLOWS": ".github/workflows/ci.yml\n.github/workflows/e2e.yml\n", "GH_TOKEN": "x"}
+            if mode is not None:
+                env["MODE"] = mode
             with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(H, "api", fake_api), \
                     mock.patch("builtins.print") as printed:
                 os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                if mode is None:
+                    os.environ.pop("MODE", None)
                 self.assertEqual(H.main(), 0)
+            if outputs is not None:
+                outputs.append(output.read_text(encoding="utf-8"))
         record = json.loads(printed.call_args.args[0].removeprefix("V6_REJECT_CANCEL "))
         return record, calls
 
@@ -226,8 +236,23 @@ class MainTests(unittest.TestCase):
         decision = record["decisions"][0]
         self.assertEqual((decision["action"], decision["runs"], decision["runs_inventory"]), ("none", [], "incomplete"))
 
+    def test_enforce_mode_emits_plan_shadow_emits_empty(self):
+        outputs = []
+        record, _ = self.run_main(summary(), mode="enforce", outputs=outputs)
+        self.assertEqual(record["mode"], "enforce")
+        plan = json.loads(outputs[0].removeprefix("plan="))
+        self.assertEqual(plan, {"pr": 7, "head_sha": HEAD, "receipt": 1, "action": "cancel", "runs": [11]})
+        outputs = []
+        self.run_main(summary(), outputs=outputs)
+        self.assertEqual(outputs[0], "plan={}\n")
+
+    def test_unknown_mode_does_nothing(self):
+        record, calls = self.run_main(summary(), mode="Enforce")
+        self.assertEqual(record.get("skipped"), "unknown_mode")
+        self.assertFalse(calls)
+
     def test_foreign_comment_or_plain_issue_does_nothing(self):
-        for kwargs in ({"comment_app": 1}, {"on_pr": False}):
+        for kwargs in ({"comment_app": 1}, {"on_pr": False}, {"action": "edited"}):
             record, calls = self.run_main(summary(), **kwargs)
             self.assertEqual(record.get("skipped"), "not_v6_event")
             self.assertFalse(calls)
@@ -236,12 +261,86 @@ class MainTests(unittest.TestCase):
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertNotIn("github.event_path", text)  # not an expression property; it renders empty
         self.assertIn('os.environ["GITHUB_EVENT_PATH"]', text)
-        job = text.split("jobs:", 1)[1]
-        self.assertNotIn("actions: write", text)
-        self.assertNotIn("inputs.mode", text)
-        self.assertIn("actions: read", job)
+        jobs = text.split("\njobs:\n", 1)[1]
+        decide_job, enforce_job = jobs.split("\n  enforce:\n", 1)
+        # The read-only decide job never holds a write token; only the enforce job does.
+        self.assertNotIn("actions: write", decide_job)
+        self.assertIn("actions: read", decide_job)
+        self.assertIn("actions: write", enforce_job)
+        self.assertIn("needs: decide", enforce_job)
+        self.assertIn("if: inputs.mode == 'enforce'", enforce_job)
+        self.assertIn("default: 'shadow'", text)
         self.assertIn("issue_comment:", text)
-        self.assertIn("group: v6-reject-cancel-${{ github.event.issue.number }}", job)
+        # Workflow-level concurrency covers both jobs, so one PR is handled at a time end to end.
+        header = text.split("\njobs:\n", 1)[0]
+        self.assertIn("group: v6-reject-cancel-${{ github.event.issue.number }}", header)
+        self.assertNotIn("secrets.", text)
+
+
+class EnforceTests(unittest.TestCase):
+    """The enforce job re-reads head and receipt before every write and waits for cancels to land."""
+
+    PLAN = {"pr": 7, "head_sha": HEAD, "receipt": 1, "action": "cancel", "runs": [11]}
+
+    def run_enforce(self, plan=None, head=HEAD, receipts=None, run_states=None, fail=None):
+        calls = []
+        states = {run_id: list(seq) for run_id, seq in (run_states or {11: ["in_progress", "completed"]}).items()}
+        receipts = receipts if receipts is not None else [v6_run(1)]
+
+        def fake_api(method, path):
+            calls.append((method, path))
+            if fail and fail[0] == (method, path):
+                raise E.ApiError(fail[1])
+            if path == f"/repos/{REPO}/pulls/7":
+                return {"state": "open", "head": {"sha": head}}
+            if path.startswith(f"/repos/{REPO}/commits/"):
+                return {"check_runs": receipts, "total_count": len(receipts)}
+            if method == "GET" and path.startswith(f"/repos/{REPO}/actions/runs/"):
+                run_id = int(path.rsplit("/", 1)[1])
+                seq = states[run_id]
+                status = seq.pop(0) if len(seq) > 1 else seq[0]
+                conclusion = "cancelled" if status == "completed" else None
+                return {"id": run_id, "status": status, "conclusion": conclusion, "run_attempt": 1}
+            return None
+
+        env = {"REPOSITORY": REPO, "PLAN": json.dumps(plan if plan is not None else self.PLAN)}
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(E, "api", fake_api), \
+                mock.patch.object(E, "SLEEP", lambda _s: None), mock.patch("builtins.print") as printed:
+            os.environ.pop("GITHUB_STEP_SUMMARY", None)
+            code = E.main()
+        record = json.loads(printed.call_args.args[0].removeprefix("V6_REJECT_CANCEL_ENFORCE "))
+        return code, record, [call for call in calls if call[0] == "POST"]
+
+    def test_cancel_applies_and_waits_until_terminal(self):
+        code, record, writes = self.run_enforce()
+        self.assertEqual((code, record["applied"], writes),
+                         (0, [11], [("POST", f"/repos/{REPO}/actions/runs/11/cancel")]))
+
+    def test_moved_head_or_new_receipt_writes_nothing(self):
+        for kwargs in ({"head": OTHER}, {"receipts": [v6_run(1), v6_run(2, completed_at="2026-12-08T11:00:00Z")]},
+                       {"receipts": [v6_run(1), v6_run(2, status="in_progress")]},
+                       {"receipts": [v6_run(1, app=99)]}):
+            code, record, writes = self.run_enforce(**kwargs)
+            self.assertEqual((code, writes), (0, []))
+            self.assertIn(record["skipped"], {"head_moved", "receipt_changed", "receipt_pending"})
+
+    def test_rerun_rechecks_before_write(self):
+        plan = dict(self.PLAN, action="rerun", runs=[12])
+        code, record, writes = self.run_enforce(plan=plan, run_states={12: ["completed"]})
+        self.assertEqual((code, record["applied"], writes),
+                         (0, [12], [("POST", f"/repos/{REPO}/actions/runs/12/rerun")]))
+
+    def test_unsettled_cancel_fails_the_job(self):
+        code, record, _ = self.run_enforce(run_states={11: ["in_progress"]})
+        self.assertEqual((code, record["unsettled"]), (1, [11]))
+
+    def test_api_error_fails_the_job(self):
+        code, record, _ = self.run_enforce(fail=(("POST", f"/repos/{REPO}/actions/runs/11/cancel"), 403))
+        self.assertEqual((code, record["error"]), (1, {"http_status": 403}))
+
+    def test_empty_plan_does_nothing(self):
+        code, record, writes = self.run_enforce(plan={})
+        self.assertEqual((code, record["skipped"], writes), (0, "empty_plan", []))
 
 
 class ApiTransportTest(unittest.TestCase):
