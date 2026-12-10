@@ -70,7 +70,7 @@ class FakeGitHub:
     def __init__(self, receipts, runs, head=HEAD, pulls=(7,)):
         self.receipts, self.runs, self.head, self.pulls = receipts, runs, head, list(pulls)
         self.calls, self.hooks, self.post_errors, self.receipt_total = [], [], {}, None
-        self.sweep_total, self.missing_pulls = None, set()
+        self.missing_pulls, self.failing_gets = set(), {}
 
     def api(self, method, path):
         self.calls.append((method, path))
@@ -91,9 +91,10 @@ class FakeGitHub:
             if int(path.rsplit("/", 1)[1]) in self.missing_pulls:
                 raise E.ApiError(404)
             return {"state": "open", "head": {"sha": self.head}}
-        if "/actions/runs?status=cancelled" in path:
-            cancelled = [run for run in self.runs if run.get("conclusion") == "cancelled"]
-            return {"workflow_runs": cancelled, "total_count": self.sweep_total or len(cancelled)}
+        if method == "GET" and path in self.failing_gets:
+            raise E.ApiError(self.failing_gets[path])
+        if path.startswith(f"/repos/{REPO}/pulls?state=open"):
+            return [{"number": n} for n in self.pulls]
         if "/check-runs" in path:
             return {"check_runs": self.receipts, "total_count": self.receipt_total or len(self.receipts)}
         if "/actions/runs?head_sha=" in path:
@@ -151,7 +152,6 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(E.plan("reject", runs, self.HEAVY, HEAD, 7), ("cancel", [11]))
         for verdict in ("not_reject", "unbound:pending", "unbound:not_parseable", "unbound:publisher_mismatch"):
             self.assertEqual(E.plan(verdict, runs, self.HEAVY, HEAD, 7), ("rerun", [13]))
-        self.assertEqual(E.plan("unbound:inventory_incomplete", runs, self.HEAVY, HEAD, 7), ("none", []))
 
     def test_second_attempt_is_never_named(self):
         self.assertEqual(E.plan("reject", [wf_run(11, attempt=2)], self.HEAVY, HEAD, 7), ("cancel", []))
@@ -221,6 +221,26 @@ class EnforceTests(unittest.TestCase):
         code, record = run_main(gh)
         self.assertEqual((code, record["applied"], len(record["failed"])), (1, [], 1))
 
+    def test_incomplete_inventory_at_recheck_is_red(self):
+        gh = FakeGitHub([v6_run()], [wf_run(11)])
+        gh.hooks.append((lambda m, p, g: "/check-runs" in p and len(g.calls) > 3,
+                         lambda g: setattr(g, "receipt_total", 5)))
+        code, record = run_main(gh)
+        self.assertEqual((code, gh.writes(), record["failed"][0]["reason"]), (1, [], "recheck_inventory_incomplete"))
+
+    def test_failed_final_run_read_is_never_retried_into_a_write(self):
+        gh = FakeGitHub([v6_run()], [wf_run(11)])
+        gh.failing_gets[f"/repos/{REPO}/actions/runs/11"] = 502
+        code, record = run_main(gh)
+        self.assertEqual((code, gh.writes(), record["failed"][0]["reason"]), (1, [], "run_read_failed"))
+        self.assertEqual(gh.calls.count(("GET", f"/repos/{REPO}/actions/runs/11")), 1)
+
+    def test_rate_limited_write_is_a_definite_refusal(self):
+        gh = FakeGitHub([v6_run()], [wf_run(11)])
+        gh.post_errors[CANCEL_11] = (429, True)
+        code, record = run_main(gh)
+        self.assertEqual((code, record["applied"]), (1, []))
+
     def test_run_restarted_after_the_fresh_decision_is_not_cancelled(self):
         gh = FakeGitHub([v6_run()], [wf_run(11)])
         gh.hooks.append((lambda m, p, g: p == f"/repos/{REPO}/actions/runs/11" and m == "GET",
@@ -234,17 +254,24 @@ class ReconcileTests(unittest.TestCase):
 
     def test_one_failing_pr_does_not_stop_the_sweep(self):
         gh = FakeGitHub([v6_run(text=summary(**APPROVED))],
-                        [wf_run(13, **self.CANCELLED), wf_run(14, pr=8, **self.CANCELLED)])
+                        [wf_run(13, **self.CANCELLED), wf_run(14, pr=8, **self.CANCELLED)], pulls=(7, 8))
         gh.missing_pulls.add(7)
         code, record = run_main(gh, "schedule", {})
         self.assertEqual((code, gh.writes()), (1, [f"/repos/{REPO}/actions/runs/14/rerun"]))
         self.assertEqual(record["failed"], [{"pr": 7, "reason": "api_error", "http_status": 404}])
 
-    def test_incomplete_sweep_listing_is_red(self):
+    def test_partial_open_pull_listing_is_processed_and_red(self):
         gh = FakeGitHub([v6_run(text=summary(**APPROVED))], [wf_run(13, **self.CANCELLED)])
-        gh.sweep_total = 500
-        code, record = run_main(gh, "schedule", {})
-        self.assertEqual((code, gh.writes()), (1, []))
+        with mock.patch.object(E, "open_pulls", lambda _r: ([7], False)):
+            code, record = run_main(gh, "schedule", {})
+        self.assertEqual((code, gh.writes()), (1, [RERUN_13]))
+        self.assertIn({"reason": "open_pulls_incomplete"}, record["failed"])
+
+    def test_every_pr_of_a_multi_pr_cancelled_run_is_reconciled(self):
+        gh = FakeGitHub([v6_run(text=summary(**APPROVED))],
+                        [wf_run(13, **self.CANCELLED), wf_run(14, pr=8, **self.CANCELLED)], pulls=())
+        code, record = run_main(gh, "workflow_run", {"workflow_run": {"id": 5, "pull_requests": [{"number": 7}, {"number": 8}]}})
+        self.assertEqual((code, gh.writes()), (0, [RERUN_13, f"/repos/{REPO}/actions/runs/14/rerun"]))
 
     def test_restored_run_cancelled_again_is_restored_up_to_the_cap(self):
         for attempt, writes in ((2, [RERUN_13]), (3, [])):
@@ -296,9 +323,10 @@ class ContractTests(unittest.TestCase):
         self.assertIn("actions: write", text.split("\njobs:\n", 1)[1])
         self.assertIn("types: [created]", text)
         group = text.split("group: >-", 1)[1].split("cancel-in-progress", 1)[0]
-        for key in ("github.event_name", "github.event.issue.number",
-                    "github.event.workflow_run.pull_requests[0].number", "'sweep'"):
+        for key in ("github.event_name", "github.event.issue.number", "github.event.workflow_run.id", "'sweep'"):
             self.assertIn(key, group)
+        # A run keyed by one of its PRs could evict a pending run that covers more PRs.
+        self.assertNotIn("pull_requests", group)
         self.assertNotIn("secrets.", text)
         self.assertNotIn("github.event_path", text)
 
