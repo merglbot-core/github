@@ -366,12 +366,15 @@ and a job summary per event.
   shows the planned state. The receipt is read after the run inventory and the head is read
   again after the receipt. A write is never re-sent: a definite refusal (4xx) fails; after an
   ambiguous response (no status, 5xx) the run is re-read and only a visible outcome counts. A
-  429 on a write is a refusal. The last read of the run before the write is never retried.
+  429 on a write is a refusal. The closing PR head read and the last read of the run before the
+  write are single requests, never retried, and a run whose attempt number is missing is never
+  written.
 - **Triggers:** `issue_comment` `created` by App 3518182 (decide and act); `workflow_run`
-  `completed` with conclusion `cancelled` of a heavy workflow (reconcile that PR, catching a
-  cancel that landed after an approval); `schedule` (reconcile every open PR on its current head,
+  `completed` with conclusion `cancelled` of a heavy `pull_request` workflow (reconcile the PR(s)
+  it names, catching a cancel that landed after an approval; a run naming no PR is ignored); `schedule` (reconcile every open PR on its current head,
   catching an approval published only as a check run, which fires no event; a partial listing is
-  processed and turns the job red). Concurrency is keyed by event and scope (one PR, one cancelled
+  processed and turns the job red; the start rotates with the clock and a 5-minute budget cut
+  turns the job red, so the same tail is never starved). Concurrency is keyed by event and scope (one PR, one cancelled
   run with all its PRs, or the sweep), so a pending run is only replaced by one that covers the
   same PRs.
 - **Permissions:** `actions: write`, `checks: read`, `pull-requests: read`, granted by the caller.
@@ -398,7 +401,8 @@ jobs:
   v6-reject-cancel:
     if: >-
       github.event_name == 'schedule' ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'cancelled') ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'cancelled' &&
+       github.event.workflow_run.event == 'pull_request') ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
        github.event.comment.performed_via_github_app.id == 3518182)
     permissions:

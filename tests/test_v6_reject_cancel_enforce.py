@@ -78,6 +78,8 @@ class FakeGitHub:
             if hook[0](method, path, self):
                 self.hooks.remove(hook)
                 hook[1](self)
+        if method == "GET" and path in self.failing_gets:
+            raise E.ApiError(self.failing_gets[path])
         if method == "POST":
             run_id = int(path.split("/")[-2])
             if path in self.post_errors:
@@ -91,10 +93,9 @@ class FakeGitHub:
             if int(path.rsplit("/", 1)[1]) in self.missing_pulls:
                 raise E.ApiError(404)
             return {"state": "open", "head": {"sha": self.head}}
-        if method == "GET" and path in self.failing_gets:
-            raise E.ApiError(self.failing_gets[path])
         if path.startswith(f"/repos/{REPO}/pulls?state=open"):
-            return [{"number": n} for n in self.pulls]
+            page = int(re.search(r"[?&]page=(\d+)", path).group(1))
+            return [{"number": n} for n in self.pulls[(page - 1) * 100:page * 100]]
         if "/check-runs" in path:
             return {"check_runs": self.receipts, "total_count": self.receipt_total or len(self.receipts)}
         if "/actions/runs?head_sha=" in path:
@@ -152,6 +153,11 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(E.plan("reject", runs, self.HEAVY, HEAD, 7), ("cancel", [11]))
         for verdict in ("not_reject", "unbound:pending", "unbound:not_parseable", "unbound:publisher_mismatch"):
             self.assertEqual(E.plan(verdict, runs, self.HEAVY, HEAD, 7), ("rerun", [13]))
+
+    def test_missing_attempt_is_never_named(self):
+        cancelled = wf_run(13, status="completed", conclusion="cancelled", attempt=None)
+        self.assertEqual(E.plan("reject", [wf_run(11, attempt=None)], self.HEAVY, HEAD, 7), ("cancel", []))
+        self.assertEqual(E.plan("not_reject", [cancelled], self.HEAVY, HEAD, 7), ("rerun", []))
 
     def test_second_attempt_is_never_named(self):
         self.assertEqual(E.plan("reject", [wf_run(11, attempt=2)], self.HEAVY, HEAD, 7), ("cancel", []))
@@ -221,6 +227,21 @@ class EnforceTests(unittest.TestCase):
         code, record = run_main(gh)
         self.assertEqual((code, record["applied"], len(record["failed"])), (1, [], 1))
 
+    def test_closing_head_read_is_single_and_fails_closed(self):
+        gh = FakeGitHub([v6_run()], [wf_run(11)])
+        gh.hooks.append((lambda m, p, g: "/check-runs" in p,
+                         lambda g: g.failing_gets.__setitem__(f"/repos/{REPO}/pulls/7", 502)))
+        code, record = run_main(gh)
+        self.assertEqual((code, gh.writes(), record["failed"][0]["reason"]), (1, [], "recheck_failed"))
+        self.assertEqual(gh.calls.count(("GET", f"/repos/{REPO}/pulls/7")), 2)  # first read + one closing read
+
+    def test_missing_attempt_at_the_write_boundary_fails_closed(self):
+        gh = FakeGitHub([v6_run()], [wf_run(11)])
+        gh.hooks.append((lambda m, p, g: m == "GET" and p == f"/repos/{REPO}/actions/runs/11",
+                         lambda g: g.runs[0].pop("run_attempt")))
+        code, record = run_main(gh)
+        self.assertEqual((code, gh.writes(), record["failed"][0]["reason"]), (1, [], "attempt_unknown"))
+
     def test_incomplete_inventory_at_recheck_is_red(self):
         gh = FakeGitHub([v6_run()], [wf_run(11)])
         gh.hooks.append((lambda m, p, g: "/check-runs" in p and len(g.calls) > 3,
@@ -261,11 +282,28 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(record["failed"], [{"pr": 7, "reason": "api_error", "http_status": 404}])
 
     def test_partial_open_pull_listing_is_processed_and_red(self):
-        gh = FakeGitHub([v6_run(text=summary(**APPROVED))], [wf_run(13, **self.CANCELLED)])
-        with mock.patch.object(E, "open_pulls", lambda _r: ([7], False)):
+        # Page 1 is read, page 2 fails after its retries: page 1 is still swept.
+        gh = FakeGitHub([v6_run(text=summary(**APPROVED))], [wf_run(13, **self.CANCELLED)], pulls=range(1, 151))
+        gh.failing_gets[f"/repos/{REPO}/pulls?state=open&per_page=100&page=2"] = 502
+        with mock.patch.object(E, "NOW", lambda: 0):
             code, record = run_main(gh, "schedule", {})
         self.assertEqual((code, gh.writes()), (1, [RERUN_13]))
         self.assertIn({"reason": "open_pulls_incomplete"}, record["failed"])
+
+    def test_sweep_budget_cut_is_red_and_the_start_rotates(self):
+        gh = FakeGitHub([v6_run(text=summary(**APPROVED))],
+                        [wf_run(13, **self.CANCELLED), wf_run(14, pr=8, **self.CANCELLED)], pulls=(7, 8))
+        clock = iter([0, 0, 1000])
+        with mock.patch.object(E, "NOW", lambda: 60), mock.patch.object(E, "CLOCK", lambda: next(clock)):
+            code, record = run_main(gh, "schedule", {})
+        # start = minute 1 % 2 -> PR 8 first; the budget ends before PR 7.
+        self.assertEqual((code, gh.writes()), (1, [f"/repos/{REPO}/actions/runs/14/rerun"]))
+        self.assertIn({"reason": "sweep_budget_exhausted", "not_reached": 1}, record["failed"])
+
+    def test_unlinked_workflow_run_is_ignored(self):
+        gh = FakeGitHub([v6_run(text=summary(**APPROVED))], [wf_run(13, **self.CANCELLED)])
+        code, record = run_main(gh, "workflow_run", {"workflow_run": {"id": 5, "pull_requests": []}})
+        self.assertEqual((code, record.get("ignored"), gh.calls), (0, "unlinked_workflow_run", []))
 
     def test_every_pr_of_a_multi_pr_cancelled_run_is_reconciled(self):
         gh = FakeGitHub([v6_run(text=summary(**APPROVED))],
@@ -322,6 +360,7 @@ class ContractTests(unittest.TestCase):
         text = ENFORCE.read_text(encoding="utf-8")
         self.assertIn("actions: write", text.split("\njobs:\n", 1)[1])
         self.assertIn("types: [created]", text)
+        self.assertIn("github.event.workflow_run.event == 'pull_request'", text)
         group = text.split("group: >-", 1)[1].split("cancel-in-progress", 1)[0]
         for key in ("github.event_name", "github.event.issue.number", "github.event.workflow_run.id", "'sweep'"):
             self.assertIn(key, group)

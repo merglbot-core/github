@@ -21,9 +21,10 @@
 # could not be evaluated, or an incomplete listing fails the job (red); other PRs still run.
 #
 # Triggers (caller): issue_comment `created` by App 3518182 on a PR (decide and act);
-# workflow_run `completed` with conclusion `cancelled` of a heavy workflow (reconcile that PR:
-# catches a cancel that landed after an approval); schedule (reconcile every open PR on its
-# current head: catches an approval published only as a check run, which fires no event). `check_run` cannot be used: GitHub
+# workflow_run `completed` with conclusion `cancelled` of a heavy pull_request workflow
+# (reconcile the PR(s) it names: catches a cancel that landed after an approval; an unlinked
+# run is ignored); schedule (reconcile every open PR on its current head, rotating start and a
+# time budget: catches an approval published only as a check run, which fires no event). `check_run` cannot be used: GitHub
 # does not start workflows on it for heads associated with GitHub Actions.
 #
 # Known cost of the safe direction: a heavy run cancelled by hand on a head that is not rejected
@@ -48,7 +49,8 @@
 #     v6-reject-cancel:
 #       if: >-
 #         github.event_name == 'schedule' ||
-#         (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'cancelled') ||
+#         (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'cancelled' &&
+#          github.event.workflow_run.event == 'pull_request') ||
 #         (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
 #          github.event.comment.performed_via_github_app.id == 3518182)
 #       permissions:
@@ -114,7 +116,15 @@ jobs:
           TRANSIENT = {None, 429, 500, 502, 503, 504}  # retried on reads
           AMBIGUOUS_WRITE = {None, 500, 502, 503, 504}  # a write that may or may not have landed
           MAX_PULL_PAGES = 10  # the sweep reads at most 1,000 open pull requests
+          SWEEP_BUDGET_SECONDS = 300  # well inside timeout-minutes; the rest is left to the next sweep
           SLEEP = time.sleep
+          CLOCK = time.monotonic
+          NOW = time.time
+
+          def attempt_of(run):
+              """The run's attempt as a positive integer, or None when the response does not establish it."""
+              value = (run or {}).get("run_attempt")
+              return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
           # BEGIN shared with reusable-v6-reject-cancel.yml (byte-identical, tested)
           def markers(summary):
@@ -200,10 +210,10 @@ jobs:
                       latest[wf_name] = run
               if verdict == "reject":
                   return "cancel", sorted(run["id"] for run in latest.values()
-                                          if run.get("status") in ACTIVE and int(run.get("run_attempt") or 1) == 1)
+                                          if run.get("status") in ACTIVE and attempt_of(run) == 1)
               return "rerun", sorted(run["id"] for run in latest.values()
                                      if run.get("status") == "completed" and run.get("conclusion") == "cancelled"
-                                     and int(run.get("run_attempt") or 1) < MAX_RERUN_ATTEMPT)
+                                     and (attempt_of(run) or MAX_RERUN_ATTEMPT) < MAX_RERUN_ATTEMPT)
 
           class ApiError(Exception):
               def __init__(self, code):
@@ -257,11 +267,13 @@ jobs:
               pull = read(f"/repos/{repository}/pulls/{number}")
               return (pull.get("head") or {}).get("sha") if pull.get("state") == "open" else None
 
-          def evaluate(repository, number, heavy):
+          def evaluate(repository, number, heavy, rerun_only=False):
               """Full decision for one pull request, read fresh.
 
               Order: PR head, run inventory, receipt, then the PR head again. The receipt is read after
-              the run inventory, and a head that moved meanwhile decides nothing.
+              the run inventory. The closing head read is a single, non-retried request: a retry would
+              let the verdict go stale; a failure or a moved head decides nothing. With `rerun_only`, a
+              head without a cancelled heavy run is answered from the run inventory alone.
               """
               head_sha = head_of(repository, number)
               decision = {"pr": number, "head_sha": head_sha, "action": "none", "runs": []}
@@ -273,6 +285,9 @@ jobs:
               except InventoryIncomplete:
                   decision.update(verdict="unbound:inventory_incomplete", runs_inventory="incomplete")
                   return decision
+              if rerun_only and not plan("not_reject", runs, heavy, head_sha, number)[1]:
+                  decision["verdict"] = "unbound:nothing_to_restore"
+                  return decision
               try:
                   check_runs = paged(f"/repos/{repository}/commits/{head_sha}/check-runs?filter=all", "check_runs")
                   reason, receipt = select_receipt(check_runs)
@@ -281,7 +296,12 @@ jobs:
               except InventoryIncomplete:
                   decision["verdict"] = "unbound:inventory_incomplete"
                   return decision
-              if head_of(repository, number) != head_sha:
+              try:
+                  pull = api("GET", f"/repos/{repository}/pulls/{number}")
+              except ApiError:
+                  decision["verdict"] = "unbound:recheck_failed"
+                  return decision
+              if pull.get("state") != "open" or (pull.get("head") or {}).get("sha") != head_sha:
                   decision["verdict"] = "unbound:head_moved"
                   return decision
               action, ids = plan(decision["verdict"], runs, heavy, head_sha, number)
@@ -300,8 +320,8 @@ jobs:
                   return
               for run_id in decision["runs"]:
                   fresh = evaluate(repository, decision["pr"], heavy)
-                  if fresh.get("verdict") == "unbound:inventory_incomplete":
-                      record["failed"].append({"pr": decision["pr"], "run": run_id, "reason": "recheck_inventory_incomplete"})
+                  if fresh.get("verdict") in UNRESOLVED:
+                      record["failed"].append({"pr": decision["pr"], "run": run_id, "reason": "recheck_" + fresh["verdict"][8:]})
                       continue
                   if (fresh["head_sha"], fresh["action"]) != (decision["head_sha"], decision["action"]) \
                           or run_id not in fresh["runs"]:
@@ -314,7 +334,10 @@ jobs:
                       record["failed"].append({"pr": decision["pr"], "run": run_id, "reason": "run_read_failed",
                                                "http_status": exc.code})
                       continue
-                  attempt = int(before.get("run_attempt") or 1)
+                  attempt = attempt_of(before)
+                  if attempt is None:
+                      record["failed"].append({"pr": decision["pr"], "run": run_id, "reason": "attempt_unknown"})
+                      continue
                   if decision["action"] == "cancel":
                       ready = before.get("status") in ACTIVE and attempt == 1
                   else:
@@ -334,16 +357,21 @@ jobs:
                           continue
                       after = read(f"/repos/{repository}/actions/runs/{run_id}")
                       if verb == "cancel":
-                          landed = after.get("conclusion") == "cancelled" and int(after.get("run_attempt") or 1) == attempt
+                          landed = after.get("conclusion") == "cancelled" and attempt_of(after) == attempt
                       else:
-                          landed = int(after.get("run_attempt") or 1) > attempt
+                          landed = (attempt_of(after) or 0) > attempt
                       (record["applied"] if landed else record["failed"]).append(entry)
+
+          UNRESOLVED = {"unbound:inventory_incomplete", "unbound:recheck_failed"}
 
           def open_pulls(repository):
               """Open PR numbers and whether the listing is complete (a partial listing is still used)."""
               numbers, page = [], 1
               while page <= MAX_PULL_PAGES:
-                  batch = read(f"/repos/{repository}/pulls?state=open&per_page=100&page={page}")
+                  try:
+                      batch = read(f"/repos/{repository}/pulls?state=open&per_page=100&page={page}")
+                  except ApiError:
+                      return numbers, False  # keep the pages already read
                   if not isinstance(batch, list):
                       return numbers, False
                   numbers.extend(pull["number"] for pull in batch)
@@ -355,9 +383,9 @@ jobs:
           def handle(repository, number, heavy, record, allowed):
               """Evaluate and act for one PR; a failure is recorded and does not stop other PRs."""
               try:
-                  decision = evaluate(repository, number, heavy)
-                  if decision.get("verdict") == "unbound:inventory_incomplete":
-                      record["failed"].append({"pr": number, "reason": "inventory_incomplete"})
+                  decision = evaluate(repository, number, heavy, rerun_only=allowed == {"rerun"})
+                  if decision.get("verdict") in UNRESOLVED:
+                      record["failed"].append({"pr": number, "reason": decision["verdict"][8:]})
                   if allowed == {"rerun"} and not (decision["action"] == "rerun" and decision["runs"]):
                       return
                   record["decisions"].append(decision)
@@ -389,16 +417,27 @@ jobs:
                       # Reconcile: restore cancelled heavy runs of PRs that are not rejected (a cancel that
                       # landed after an approval, or an approval published only as a check run).
                       # Reconcile never cancels.
-                      linked = [pr.get("number") for pr in (event.get("workflow_run") or {}).get("pull_requests") or []]
-                      if event_name == "workflow_run" and linked:
-                          numbers = linked  # the cancelled run names its PR(s)
+                      numbers, budget = [], None
+                      if event_name == "workflow_run":
+                          # Only the PR(s) the cancelled run names; an unlinked run is left to the schedule.
+                          numbers = [pr.get("number") for pr in (event.get("workflow_run") or {}).get("pull_requests") or []]
+                          if not numbers:
+                              record["ignored"] = "unlinked_workflow_run"
                       else:
                           # Every open PR, judged on its current head: covers a later attempt cancelled on
-                          # an old run, too. A partial listing is processed and turns the job red.
+                          # an old run, too. A partial listing is processed and turns the job red. The
+                          # start rotates with the clock, so a budget cut never starves the same tail.
                           numbers, complete = open_pulls(repository)
                           if not complete:
                               record["failed"].append({"reason": "open_pulls_incomplete"})
-                      for number in numbers:
+                          if numbers:
+                              start = int(NOW() // 60) % len(numbers)
+                              numbers = numbers[start:] + numbers[:start]
+                          budget = CLOCK() + SWEEP_BUDGET_SECONDS
+                      for index, number in enumerate(numbers):
+                          if budget is not None and CLOCK() >= budget:
+                              record["failed"].append({"reason": "sweep_budget_exhausted", "not_reached": len(numbers) - index})
+                              break
                           handle(repository, number, heavy, record, {"rerun"})
                   else:
                       record["ignored"] = "unsupported_event"
