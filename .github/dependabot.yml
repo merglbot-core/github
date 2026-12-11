@@ -29,7 +29,7 @@ updates:
           - "minor"
           - "patch"
   - package-ecosystem: "npm"
-    directory: "/"
+    directory: "/dashboard"
     schedule:
       interval: "monthly"
     # Monthly + 7-day cooldown for version updates (merglbot-core/github#916, owner 2026-09-23);
