@@ -301,6 +301,120 @@ jobs:
     if: ${{ !cancelled() && needs.runtime-changes.outputs.runtime != 'false' }}
 ```
 
+## reusable-v6-reject-cancel.yml
+
+Shadow of cancel-on-reject for github#1123 (read only). When the V6 gate rejects the current head
+of a PR, the heavy test runs of that head no longer decide anything; this workflow records the
+ones still queued or running and, for a head that is no longer rejected, the ones that ended
+cancelled. Cancelling is a separate, write-capable workflow reviewed on its own.
+Receipt selection follows `MERGLBOT_PR_ASSISTANT_V6.md` section 3 (App 3518182 only, any active
+run = pending, newest completed by `(completed_at, id)`, bound to this PR and head); a rejection
+is `changes_required` + `fix_findings` + a positive finding count + a produced engine `fail`.
+Output: one `V6_REJECT_CANCEL {...}` JSON line and a job summary per event.
+
+- **Trigger:** `issue_comment` (`created`, `edited`) filtered to comments posted by App 3518182
+  on a pull request; the V6 gate posts one with every receipt. The comment is only a prompt: the
+  decision is read from the check-run receipt. `check_run` is not usable, because GitHub does not
+  start workflows on it when the head SHA is associated with GitHub Actions (every head with
+  heavy runs). Skipped jobs for other comments cost nothing.
+- **Permissions:** `actions: read`, `checks: read`, `pull-requests: read`, granted by the caller.
+  API calls go through `gh api`; the job token stays in gh's environment. One run per PR at a
+  time (`concurrency`). There is no write path.
+- **Run selection:** a run counts only when its head SHA, `pull_request` event and workflow path
+  (ref suffix such as `@refs/pull/7/merge` stripped) match and it provably belongs to the reviewed
+  PR: a `refs/pull/<N>/` ref must name that PR; without one, its `pull_requests` association must
+  be exactly that PR. Per workflow only the latest run on the head is considered, and only a first
+  attempt, on both the cancel and the re-run side.
+- **Recovery and fail-closed behaviour:** a foreign publisher, pending run, foreign or unparseable
+  receipt, closed PR, or an incomplete listing (more than 10 pages, or fewer unique rows than the
+  reported `total_count`) records no candidate runs. To switch it off, remove the caller.
+
+```yaml
+on:
+  issue_comment:
+    types: [created, edited]
+permissions:
+  contents: read
+jobs:
+  v6-reject-cancel:
+    if: github.event.issue.pull_request && github.event.comment.performed_via_github_app.id == 3518182
+    permissions:
+      actions: read
+      checks: read
+      pull-requests: read
+    uses: merglbot-core/github/.github/workflows/reusable-v6-reject-cancel.yml@<40-hex sha>
+    with:
+      heavy_workflows: |
+        .github/workflows/ci.yml
+```
+
+## reusable-v6-reject-cancel-enforce.yml
+
+Write-capable counterpart of the shadow above (github#1123), in its own file so a shadow caller
+never needs `actions: write`. It cancels the heavy runs of a PR head that V6 rejected and re-runs
+them when the head is no longer rejected. Output: one `V6_REJECT_CANCEL_ENFORCE {...}` JSON line
+and a job summary per event.
+
+- **Cancel** only on a positive, bound rejection of the current head, only a first attempt, and
+  only from the gate's PR comment. **Re-run** on any other verdict (approval, unbound, check-only
+  receipt, pending review): the latest cancelled attempt of each heavy workflow, up to the third
+  attempt. A restored run is never a first attempt, so it is never cancelled again. Reconciliation
+  never cancels.
+- **Before every write** the whole decision is read again: PR head, paginated receipt selection
+  and classification, paginated run inventory, run status and first attempt. A write is sent only
+  while the fresh decision names the same head, action and run and a direct read of the run still
+  shows the planned state. The receipt is read after the run inventory and the head is read
+  again after the receipt. A write is never re-sent: a definite refusal (4xx) fails; after an
+  ambiguous response (no status, 5xx) the run is re-read and only a visible outcome counts. A
+  429 on a write is a refusal. The closing PR head read and the last read of the run before the
+  write are single requests, never retried, and a run whose attempt number is missing is never
+  written.
+- **Triggers:** `issue_comment` `created` by App 3518182 (decide and act); `workflow_run`
+  `completed` with conclusion `cancelled` of a heavy `pull_request` workflow (reconcile the PR(s)
+  it names, catching a cancel that landed after an approval; a run naming no PR is ignored); `schedule` (reconcile every open PR on its current head,
+  catching an approval published only as a check run, which fires no event; a partial listing is
+  processed and turns the job red; the start rotates with the clock and a 5-minute budget cut
+  turns the job red, so the same tail is never starved). Concurrency is keyed by event and scope (one PR, one cancelled
+  run with all its PRs, or the sweep), so a pending run is only replaced by one that covers the
+  same PRs.
+- **Permissions:** `actions: write`, `checks: read`, `pull-requests: read`, granted by the caller.
+- **Failure:** a write that did not land, a PR that could not be evaluated, or an incomplete
+  listing (also at the re-check before a write) fails the job (red). In a sweep the other PRs
+  are still handled.
+- **Known cost:** a heavy run cancelled by hand on a head that is not rejected is re-run too.
+- **Rollback:** point the caller back to `reusable-v6-reject-cancel.yml` (or remove it). Re-run
+  any run it cancelled on a head that is no longer rejected from the Actions UI; until the switch,
+  the reconcile triggers do this automatically.
+
+```yaml
+on:
+  issue_comment:
+    types: [created]
+  workflow_run:
+    workflows: [ci]   # names of the heavy workflows
+    types: [completed]
+  schedule:
+    - cron: '23 */3 * * *'
+permissions:
+  contents: read
+jobs:
+  v6-reject-cancel:
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'cancelled' &&
+       github.event.workflow_run.event == 'pull_request') ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+       github.event.comment.performed_via_github_app.id == 3518182)
+    permissions:
+      actions: write
+      checks: read
+      pull-requests: read
+    uses: merglbot-core/github/.github/workflows/reusable-v6-reject-cancel-enforce.yml@<40-hex sha>
+    with:
+      heavy_workflows: |
+        .github/workflows/ci.yml
+```
+
 ## reusable-deploy-cloud-run-wif.yml: env_vars
 
 `env_vars` takes the same comma-separated `NAME=value` list as the secrets-based variant. By default it is
