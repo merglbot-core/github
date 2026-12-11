@@ -2,7 +2,9 @@
 
 The separate source component landed in github#1012 at
 `e6b0b8864f92b1453278250ae773d331c7a81165`. The reusable build workflow now
-references that immutable source, explicitly selects Python 3.11, and uploads
+references the immutable source at `5b04c8ec5aa54c1c00f4b1af7f193761294e5872`
+(github#1111; `action.yml` and `generate.py` are byte-identical to the landed
+commit, so both witnesses are unchanged), explicitly selects Python 3.11, and uploads
 only the generated temporary paths returned by the action. Existing workflow
 outputs retain their names. A pushing build still validates a missing digest;
 a non-pushing build without a manifest skips generation and upload.

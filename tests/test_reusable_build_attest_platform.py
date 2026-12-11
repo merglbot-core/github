@@ -14,7 +14,7 @@ import unittest
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/reusable-build-attest.yml"
 INDEX = "sha256:" + "a" * 64
 CHILD = "sha256:" + "b" * 64
-PROVENANCE_SOURCE = "e6b0b8864f92b1453278250ae773d331c7a81165"
+PROVENANCE_SOURCE = "5b04c8ec5aa54c1c00f4b1af7f193761294e5872"
 # Read from the landed source commit, not from the worktree under test. A pin
 # bump must re-read that commit and update these two source witnesses together.
 PROVENANCE_SOURCE_SHA256 = {
