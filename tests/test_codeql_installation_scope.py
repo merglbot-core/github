@@ -513,6 +513,8 @@ fs.writeSync = function(fd, bytes, offset, length, position) {
         scheduled.mkdir(parents=True)
         (scheduled / "latest.json").write_text("sentinel")
         (scheduled / "history.jsonl").write_text("sentinel\n")
+        # An orphaned temporary of a dead writer in the scheduled directory must survive too.
+        (scheduled / ".latest.json.999999.0123456789abcdef.tmp").write_text("partial")
         before = {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in scheduled.iterdir()}
         self.output.mkdir()
         moved = self.root / "moved-output"
@@ -552,6 +554,16 @@ fs.readdirSync = function() {
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
         self.assertFalse((self.output / "latest.json").exists())
+
+    def test_new_output_directory_is_private_under_a_permissive_umask(self):
+        previous = os.umask(0o002)
+        try:
+            result = self.run_scanner()
+        finally:
+            os.umask(previous)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.run_scanner().returncode, 0)
 
     def test_orphaned_temporary_of_a_dead_writer_is_removed(self):
         self.output.mkdir()

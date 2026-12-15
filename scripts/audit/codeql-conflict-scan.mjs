@@ -495,11 +495,16 @@ function fsyncDirectory(path) {
 // The output directory's own entry is synced on every run, because an earlier run may have
 // been interrupted between creating it and syncing its parent.
 function ensureOutputDirectory() {
-  mkdirSync(OUT_DIR, { recursive: true });
+  mkdirSync(OUT_DIR, { recursive: true, mode: 0o700 });
   // An earlier run may have created several levels and stopped before syncing them, so
-  // every entry on the path to the root is synced, not only the ones created now.
+  // every entry on the path to the root is synced. An ancestor this user may traverse but not
+  // read (for example root-owned 0711) cannot hold an entry this user created; it is skipped.
   for (let cursor = OUT_DIR; dirname(cursor) !== cursor; cursor = dirname(cursor)) {
-    fsyncDirectory(dirname(cursor));
+    try {
+      fsyncDirectory(dirname(cursor));
+    } catch (error) {
+      if (error.code !== 'EACCES' && error.code !== 'EPERM') throw error;
+    }
   }
 }
 
@@ -533,7 +538,7 @@ function assertPrivatePath(real) {
 function assertPinned() {
   const entry = lstatSync(pinned.real);
   if (!entry.isDirectory() || entry.dev !== pinned.dev || entry.ino !== pinned.ino
-      || realpathSync(pinned.real) !== pinned.real) {
+      || realpathSync(pinned.real) !== pinned.real || realpathSync(OUT_DIR) !== pinned.real) {
     throw new Error('output_directory_changed');
   }
   if (isolatedOutput && existsSync(SCHEDULED_DIR)) {
@@ -599,6 +604,7 @@ function removeOrphanedTemporaries() {
     try {
       const entry = lstatSync(path);
       if (!entry.isFile() || (scope && entry.dev === scope.dev && entry.ino === scope.ino)) continue;
+      assertPinned();
       unlinkSync(path);
     } catch (error) {
       // A concurrent run already removed it.
@@ -611,6 +617,7 @@ function removeOrphanedTemporaries() {
 // file (for example the installation scope); only that file is removed on failure.
 function replaceAtomically(path, text) {
   const temporary = join(dirname(path), `.${basename(path)}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
+  assertPinned();
   const fd = openSync(temporary, 'wx', 0o600);
   let pending = true;
   try {
@@ -625,7 +632,10 @@ function replaceAtomically(path, text) {
     pending = false;
   } finally {
     if (pending) {
-      try { unlinkSync(temporary); } catch { /* the original error is reported */ }
+      try {
+        assertPinned();
+        unlinkSync(temporary);
+      } catch { /* the original error is reported */ }
     }
   }
   fsyncDirectory(dirname(path));
