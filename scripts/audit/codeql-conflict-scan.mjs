@@ -15,8 +15,9 @@
 // Output: ~/.merglbot/codeql-conflict/latest.json (+ history jsonl). Exit codes:
 //   0 = swept, no conflict     2 = conflict(s) found     1 = scan, report publication or output delivery incomplete
 // Publication appends one durable history line first, then atomically replaces latest.json
-// (temporary file, fsync, rename, directory fsync). An interrupted run therefore leaves the
-// previous latest.json intact and at most one incomplete final history line, which readers skip.
+// (temporary file, fsync, rename, directory fsync). A reader sees either the complete previous
+// or the complete new latest.json, never a partial one. An interrupted append leaves at most one
+// incomplete history line, which the next run terminates and readers skip.
 // A partial sweep is reported as status=DEGRADED with the unswept repos named; it is
 // NOT a clean zero. The autonomy digest renders this file and flags staleness.
 //
@@ -25,7 +26,8 @@
 
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, mkdtempSync, chmodSync, rmSync, existsSync, lstatSync,
-  realpathSync, fstatSync, writeSync, openSync, closeSync, fsyncSync, renameSync, unlinkSync } from 'node:fs';
+  realpathSync, fstatSync, writeSync, openSync, closeSync, fsyncSync, renameSync, unlinkSync,
+  readSync, readdirSync, statSync, constants as fsConstants } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve, dirname, basename } from 'node:path';
@@ -89,9 +91,15 @@ function validateOutputIsolation() {
   if (canonicalDestination(OUT_DIR) === canonicalDestination(SCHEDULED_DIR)) {
     throw new Error('output_must_be_isolated');
   }
+  const scope = statSync(scopeFile);
   for (const path of [join(OUT_DIR, 'latest.json'), join(OUT_DIR, 'history.jsonl')]) {
+    if (canonicalDestination(path) === canonicalDestination(resolve(scopeFile))) {
+      throw new Error('output_aliases_installation_scope');
+    }
     try {
-      if (lstatSync(path).isSymbolicLink()) throw new Error('output_file_symlink_denied');
+      const entry = lstatSync(path);
+      if (entry.isSymbolicLink()) throw new Error('output_file_symlink_denied');
+      if (entry.dev === scope.dev && entry.ino === scope.ino) throw new Error('output_aliases_installation_scope');
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
     }
@@ -480,13 +488,59 @@ function fsyncDirectory(path) {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-function appendDurable(path, text) {
-  const fd = openSync(path, 'a', 0o600);
+// Create the output directory and make every new directory entry durable in its parent.
+function ensureOutputDirectory() {
+  const created = [];
+  for (let cursor = OUT_DIR; !existsSync(cursor); cursor = dirname(cursor)) {
+    if (dirname(cursor) === cursor) break;
+    created.unshift(cursor);
+  }
+  mkdirSync(OUT_DIR, { recursive: true });
+  for (const path of created) fsyncDirectory(dirname(path));
+}
+
+// The history file is never followed through a symlink. A final line left incomplete by an
+// interrupted run is terminated first, so this run's line stays parseable on its own.
+function appendHistory(text) {
+  const flags = fsConstants.O_RDWR | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW;
+  const fd = openSync(HISTORY, flags, 0o600);
   try {
-    writeAll(fd, text);
+    const { size } = fstatSync(fd);
+    let prefix = '';
+    if (size > 0) {
+      const last = Buffer.alloc(1);
+      if (readSync(fd, last, 0, 1, size - 1) !== 1) throw new Error('history_unreadable');
+      if (last[0] !== 0x0a) prefix = '\n';
+    }
+    writeAll(fd, prefix + text);
     fsyncSync(fd);
   } finally {
     closeSync(fd);
+  }
+  fsyncDirectory(OUT_DIR);
+}
+
+const TEMPORARY = /^\.latest\.json\.([1-9][0-9]*)\.[0-9a-f]{16}\.tmp$/;
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+}
+
+// A killed run cannot reach its cleanup. Remove only regular files with this run family's
+// temporary name whose writer process no longer exists; never the installation scope.
+function removeOrphanedTemporaries() {
+  const scope = scopeFile ? statSync(scopeFile) : null;
+  for (const name of readdirSync(OUT_DIR)) {
+    const match = TEMPORARY.exec(name);
+    if (!match || Number(match[1]) === process.pid || processAlive(Number(match[1]))) continue;
+    const path = join(OUT_DIR, name);
+    const entry = lstatSync(path);
+    if (!entry.isFile() || (scope && entry.dev === scope.dev && entry.ino === scope.ino)) continue;
+    unlinkSync(path);
   }
 }
 
@@ -517,11 +571,12 @@ function publishReport() {
   report.finished_at = new Date().toISOString();
   try {
     validateOutputIsolation();
-    mkdirSync(OUT_DIR, { recursive: true });
-    appendDurable(HISTORY, JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
+    ensureOutputDirectory();
+    removeOrphanedTemporaries();
+    appendHistory( JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
     replaceAtomically(LATEST, JSON.stringify(report, null, 2) + '\n');
   } catch {
-    // The verdict still reaches stdout; the run is incomplete because no durable report exists.
+    // The verdict still reaches stdout. Durable publication of this run was not confirmed.
     report.errors.push('report publication failed');
     process.exitCode = 1;
   }

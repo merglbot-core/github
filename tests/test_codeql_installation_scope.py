@@ -353,7 +353,8 @@ require('node:module').syncBuiltinESMExports();
         previous = (self.output / "latest.json").read_bytes()
         # An approved scope stored beside the reports must never be touched by publication.
         inside = self.output / ".latest.json.pending"
-        inside.write_bytes(self.scope.read_bytes())
+        approved = self.scope.read_bytes()
+        inside.write_bytes(approved)
         self.scope = inside
         preload = self._fs_failure_preload("rename-failure", """
 const rename = fs.renameSync;
@@ -365,7 +366,7 @@ fs.renameSync = function(from, to) {
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
         self.assertEqual((self.output / "latest.json").read_bytes(), previous)
-        self.assertTrue(inside.exists())
+        self.assertEqual(inside.read_bytes(), json.dumps(json.loads(approved)).encode())
         self.assertEqual(sorted(p.name for p in self.output.iterdir()),
                          [".latest.json.pending", "history.jsonl", "latest.json"])
         self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 2)
@@ -399,7 +400,7 @@ fs.writeSync = function(fd) {
         preload = self._fs_failure_preload("history-failure", """
 const open = fs.openSync;
 fs.openSync = function(path, flags) {
-  if (flags === 'a' && String(path).endsWith('history.jsonl')) {
+  if (String(path).endsWith('history.jsonl')) {
     throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
   }
   return open.apply(this, arguments);
@@ -411,6 +412,63 @@ fs.openSync = function(path, flags) {
         self.assertIn("report publication failed", report["errors"])
         self.assertEqual((self.output / "latest.json").read_bytes(), previous)
         self.assertEqual((self.output / "history.jsonl").read_bytes(), history)
+
+    def test_incomplete_history_line_is_terminated_before_the_next_record(self):
+        self.output.mkdir()
+        (self.output / "history.jsonl").write_bytes(b'{"at":"2026-12-01T00:00:00Z","sta')
+        result = self.run_scanner()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = (self.output / "history.jsonl").read_bytes().split(b"\n")
+        self.assertEqual(lines[-1], b"")
+        self.assertEqual(lines[0], b'{"at":"2026-12-01T00:00:00Z","sta')
+        self.assertEqual(json.loads(lines[1])["status"], "OK")
+
+    def test_scheduled_history_symlink_is_not_followed(self):
+        scheduled = self.root / ".merglbot" / "codeql-conflict"
+        scheduled.mkdir(parents=True)
+        target = self.root / "outside.jsonl"
+        target.write_text("sentinel\n")
+        (scheduled / "history.jsonl").symlink_to(target)
+        result = self.run_scanner(installation=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
+        self.assertEqual(target.read_text(), "sentinel\n")
+        self.assertFalse((scheduled / "latest.json").exists())
+
+    def test_installation_scope_cannot_alias_a_report_file(self):
+        original = self.scope
+        approved = original.read_bytes()
+        for name, link in (("history.jsonl", False), ("latest.json", True)):
+            with self.subTest(name=name):
+                self.scope = original
+                if self.output.exists():
+                    for entry in self.output.iterdir():
+                        entry.unlink()
+                else:
+                    self.output.mkdir()
+                if link:
+                    os.link(self.scope, self.output / name)
+                else:
+                    (self.output / name).write_bytes(approved)
+                    self.scope = self.output / name
+                calls = len(self.calls_made())
+                result = self.run_scanner()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(len(self.calls_made()), calls)
+                self.assertEqual((self.output / name).read_bytes(), self.scope.read_bytes())
+
+    def test_orphaned_temporary_of_a_dead_writer_is_removed(self):
+        self.output.mkdir()
+        dead = self.output / ".latest.json.999999.0123456789abcdef.tmp"
+        live = self.output / f".latest.json.{os.getpid()}.0123456789abcdef.tmp"
+        unrelated = self.output / ".latest.json.pending"
+        for path in (dead, live, unrelated):
+            path.write_text("partial")
+        result = self.run_scanner()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(dead.exists())
+        self.assertTrue(live.exists())
+        self.assertTrue(unrelated.exists())
 
     def test_exact_installation_scope_scans_without_user_or_org_discovery(self):
         result = self.run_scanner()
