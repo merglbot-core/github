@@ -471,7 +471,7 @@ function publishReport() {
     history: JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }),
   });
   // Values are passed as `--name=value`, so a path that starts with `-` stays a value.
-  const publisher = ['-I', fileURLToPath(new URL('./codeql_report_publish.py', import.meta.url)), `--output-dir=${OUT_DIR}`];
+  const publisher = ['-I', fileURLToPath(new URL('./codeql_report_publish.py', import.meta.url)), `--output-dir=${resolve(OUT_DIR)}`];
   // The scanner and the publisher share the working directory, so the scope path is passed as given.
   if (scopeFile) publisher.push(`--installation-scope=${scopeFile}`);
   try {

@@ -57,16 +57,39 @@ def _fsync(fd):
     os.fsync(fd)
 
 
+def _make_directories(path):
+    """`mkdir -p` that also syncs the parent of each directory it creates."""
+    missing = []
+    head = path
+    while not os.path.lexists(head):
+        missing.append(head)
+        parent = os.path.dirname(head)
+        if parent == head:
+            break
+        head = parent
+    for directory in reversed(missing):
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            # Another run created it first; the kernel open below checks what is there.
+            pass
+        parent = os.open(os.path.dirname(directory), os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            _fsync(parent)
+        finally:
+            os.close(parent)
+
+
 def open_output_directory(path):
     """Create the output like `mkdir -p` on main and pin it with one kernel path resolution.
 
-    Resolution, symlinks, permissions and path limits are the kernel's, exactly as on main. From
-    the pinned descriptor on, every report operation is relative to it, so a later redirect of
-    the path cannot move any write.
+    Resolution, symlinks and path limits are the kernel's, as on main. The output must be
+    readable as well as writable by its owner, because the directory itself is synced. From the
+    pinned descriptor on, every report operation is relative to it, so a later redirect of the
+    path cannot move any write.
     """
-    if not os.path.isabs(path):
-        raise PublishError("output_path_not_absolute")
-    os.makedirs(path, 0o700, exist_ok=True)
+    path = os.path.abspath(path)
+    _make_directories(path)
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         _check_output(os.fstat(fd))
@@ -91,6 +114,9 @@ def check_report_names(dir_fd, scope):
             continue
         if stat.S_ISLNK(entry.st_mode):
             raise PublishError("output_file_symlink_denied")
+        # A FIFO, socket or directory under a report name is never replaced or appended to.
+        if not stat.S_ISREG(entry.st_mode):
+            raise PublishError("output_file_not_regular")
         if scope is not None and (entry.st_dev, entry.st_ino) == (scope.st_dev, scope.st_ino):
             raise PublishError("output_aliases_installation_scope")
 

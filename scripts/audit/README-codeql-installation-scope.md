@@ -40,7 +40,8 @@ and verify it before replacing the scheduled script, for example with
 reports `report publication failed` and exits 1. The publisher writes the
 history record first and then replaces `latest.json` atomically, with every
 write relative to the output directory pinned once by the kernel. The output
-directory must be owned by the scanning user and not writable by others. The
+directory must be owned by the scanning user, readable and writable by that
+user, and not writable by others. The
 probe parses YAML structure without executing it. Scheduled mode follows
 reusable calls and treats unreadable or unresolved calls as unswept. In
 installation mode with default setup enabled, an active reusable call from a

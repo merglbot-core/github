@@ -2,6 +2,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import stat
 import tempfile
 import unittest
@@ -197,8 +198,11 @@ class ReportPublishTest(unittest.TestCase):
         self.assertEqual(other.read_text(), "sentinel\n")
         (self.out / "history.jsonl").unlink()
         os.mkfifo(self.out / "history.jsonl")
-        with self.assertRaisesRegex(publisher.PublishError, "history_not_regular_file"):
-            self.publish()
+        # The name check refuses it first; the open check still holds when the name is swapped
+        # after that check.
+        with mock.patch.object(publisher, "check_report_names", lambda dir_fd, scope: None):
+            with self.assertRaisesRegex(publisher.PublishError, "history_not_regular_file"):
+                self.publish()
         self.assertFalse((self.out / "latest.json").exists())
 
     def test_scope_aliasing_a_report_file_is_refused(self):
@@ -321,6 +325,33 @@ class ReportPublishTest(unittest.TestCase):
         self.out = sub / "link" / "out"
         self.publish()
         self.assertTrue((reports / "out" / "latest.json").exists())
+
+    def test_non_regular_report_names_are_refused(self):
+        for name in ("latest.json", "history.jsonl"):
+            with self.subTest(name=name):
+                shutil.rmtree(self.out, ignore_errors=True)
+                self.out.mkdir(mode=0o700)
+                os.mkfifo(self.out / name)
+                with self.assertRaisesRegex(publisher.PublishError, "output_file_not_regular"):
+                    self.publish()
+                self.assertEqual(self.names(), [name])
+
+    def test_created_directories_are_synced_in_their_parents(self):
+        synced = []
+        self.out = self.root / "a" / "b"
+        with mock.patch.object(publisher, "_fsync", side_effect=lambda fd: synced.append(os.fstat(fd).st_ino)):
+            self.publish()
+        self.assertIn(self.root.stat().st_ino, synced)
+        self.assertIn((self.root / "a").stat().st_ino, synced)
+
+    def test_relative_output_is_resolved_from_the_working_directory(self):
+        cwd = os.getcwd()
+        os.chdir(self.root)
+        try:
+            publisher.publish("rel-out", "{}\n", "{}")
+        finally:
+            os.chdir(cwd)
+        self.assertTrue((self.root / "rel-out" / "latest.json").exists())
 
     def test_cli_requires_json_objects(self):
         for payload in ({"latest": "x", "history": "{}"}, {"latest": "{}\n", "history": ""},
