@@ -414,7 +414,7 @@ fs.openSync = function(path, flags) {
         self.assertEqual((self.output / "history.jsonl").read_bytes(), history)
 
     def test_incomplete_history_line_is_terminated_before_the_next_record(self):
-        self.output.mkdir()
+        self.output.mkdir(mode=0o700)
         (self.output / "history.jsonl").write_bytes(b'{"at":"2026-12-01T00:00:00Z","sta')
         result = self.run_scanner()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -446,7 +446,7 @@ fs.openSync = function(path, flags) {
                     for entry in self.output.iterdir():
                         entry.unlink()
                 else:
-                    self.output.mkdir()
+                    self.output.mkdir(mode=0o700)
                 if link:
                     os.link(self.scope, self.output / name)
                 else:
@@ -501,7 +501,7 @@ fs.writeSync = function(fd, bytes, offset, length, position) {
     def test_history_with_another_link_is_not_written(self):
         scheduled = self.root / "scheduled-history.jsonl"
         scheduled.write_text("sentinel\n")
-        self.output.mkdir()
+        self.output.mkdir(mode=0o700)
         os.link(scheduled, self.output / "history.jsonl")
         result = self.run_scanner()
         self.assertEqual(result.returncode, 1, result.stderr)
@@ -516,7 +516,7 @@ fs.writeSync = function(fd, bytes, offset, length, position) {
         # An orphaned temporary of a dead writer in the scheduled directory must survive too.
         (scheduled / ".latest.json.999999.0123456789abcdef.tmp").write_text("partial")
         before = {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in scheduled.iterdir()}
-        self.output.mkdir()
+        self.output.mkdir(mode=0o700)
         moved = self.root / "moved-output"
         preload = self._fs_failure_preload("redirect-during-lock", """
 const readdir = fs.readdirSync;
@@ -540,7 +540,7 @@ fs.readdirSync = function() {
         self.assertEqual(sorted(p.name for p in moved.iterdir()), [])
 
     def test_output_directory_writable_by_others_is_refused(self):
-        self.output.mkdir()
+        self.output.mkdir(mode=0o700)
         os.chmod(self.output, 0o777)
         result = self.run_scanner()
         self.assertEqual(result.returncode, 1, result.stderr)
@@ -548,7 +548,7 @@ fs.readdirSync = function() {
         self.assertEqual(list(self.output.iterdir()), [])
 
     def test_history_that_is_not_a_regular_file_is_refused_without_blocking(self):
-        self.output.mkdir()
+        self.output.mkdir(mode=0o700)
         os.mkfifo(self.output / "history.jsonl")
         result = self.run_scanner()
         self.assertEqual(result.returncode, 1, result.stderr)
@@ -565,8 +565,18 @@ fs.readdirSync = function() {
         self.assertEqual(self.output.stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.run_scanner().returncode, 0)
 
+    def test_shared_ancestor_is_refused_before_creating_directories(self):
+        shared = self.root / "shared"
+        shared.mkdir()
+        os.chmod(shared, 0o777)
+        self.output = shared / "nested" / "output"
+        result = self.run_scanner()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
+        self.assertEqual(list(shared.iterdir()), [])
+
     def test_orphaned_temporary_of_a_dead_writer_is_removed(self):
-        self.output.mkdir()
+        self.output.mkdir(mode=0o700)
         dead = self.output / ".latest.json.999999.0123456789abcdef.tmp"
         live = self.output / f".latest.json.{os.getpid()}.0123456789abcdef.tmp"
         unrelated = self.output / ".latest.json.pending"
@@ -888,7 +898,7 @@ process.stderr.write = (chunk, ...args) => {
         scheduled = self.root / '.merglbot' / 'codeql-conflict'
         scheduled.mkdir(parents=True)
         (scheduled / 'latest.json').write_text('sentinel')
-        self.output.mkdir()
+        self.output.mkdir(mode=0o700)
         (self.output / 'latest.json').symlink_to(scheduled / 'latest.json')
         result = self.run_scanner()
         self.assertNotEqual(result.returncode, 0)
@@ -896,7 +906,7 @@ process.stderr.write = (chunk, ...args) => {
         self.assertEqual(self.calls_made(), [])
 
     def test_broken_output_file_symlink_is_denied(self):
-        self.output.mkdir()
+        self.output.mkdir(mode=0o700)
         (self.output / 'latest.json').symlink_to(self.root / 'missing-report.json')
         result = self.run_scanner()
         self.assertNotEqual(result.returncode, 0)

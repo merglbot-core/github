@@ -32,7 +32,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, mkdtempSync, chmodSync, rmSync, existsSync, lstatSync,
   realpathSync, fstatSync, writeSync, openSync, closeSync, fsyncSync, renameSync, unlinkSync,
-  readSync, readdirSync, statSync, constants as fsConstants } from 'node:fs';
+  readSync, readdirSync, statSync, accessSync, constants as fsConstants } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve, dirname, basename } from 'node:path';
@@ -486,25 +486,33 @@ function writeAll(fd, text) {
   }
 }
 
-function fsyncDirectory(path) {
-  const fd = openSync(path, 'r');
-  try { fsyncSync(fd); } finally { closeSync(fd); }
-}
-
 // Create the output directory and make every new directory entry durable in its parent.
 // The output directory's own entry is synced on every run, because an earlier run may have
 // been interrupted between creating it and syncing its parent.
 function ensureOutputDirectory() {
+  // The existing part of the path is checked before anything is created under it.
+  let existing = OUT_DIR;
+  while (!existsSync(existing)) existing = dirname(existing);
+  assertPrivatePath(realpathSync(existing), existing === OUT_DIR);
   mkdirSync(OUT_DIR, { recursive: true, mode: 0o700 });
   // An earlier run may have created several levels and stopped before syncing them, so
-  // every entry on the path to the root is synced. An ancestor this user may traverse but not
-  // read (for example root-owned 0711) cannot hold an entry this user created; it is skipped.
+  // every entry on the path to the root is synced. Only an ancestor this user can neither read
+  // nor write (for example root-owned 0711) is skipped: no entry of this user can be in it.
   for (let cursor = OUT_DIR; dirname(cursor) !== cursor; cursor = dirname(cursor)) {
+    const parent = dirname(cursor);
+    let fd;
     try {
-      fsyncDirectory(dirname(cursor));
+      fd = openSync(parent, 'r');
     } catch (error) {
-      if (error.code !== 'EACCES' && error.code !== 'EPERM') throw error;
+      if (error.code !== 'EACCES') throw error;
+      try {
+        accessSync(parent, fsConstants.W_OK);
+      } catch {
+        continue;
+      }
+      throw error;
     }
+    try { fsyncSync(fd); } finally { closeSync(fd); }
   }
 }
 
@@ -514,21 +522,28 @@ function ensureOutputDirectory() {
 let pinned = null;
 function pinOutputDirectory() {
   const real = realpathSync(OUT_DIR);
-  const entry = statSync(real);
-  if (!entry.isDirectory()) throw new Error('output_not_directory');
-  pinned = { real, dev: entry.dev, ino: entry.ino };
+  const fd = openSync(real, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+  const entry = fstatSync(fd);
+  pinned = { real, dev: entry.dev, ino: entry.ino, fd };
   assertPinned();
   assertPrivatePath(real);
+}
+// Directory entries are synced through the descriptor opened at pinning, never by path.
+function fsyncPinned() {
+  fsyncSync(pinned.fd);
+}
+function unpinOutputDirectory() {
+  if (pinned) closeSync(pinned.fd);
 }
 
 // The output directory belongs to this user and is not writable by others; every ancestor is
 // owned by this user or root and writable by others only when sticky (for example /tmp).
-function assertPrivatePath(real) {
+function assertPrivatePath(real, isOutput = true) {
   const uid = process.getuid();
   for (let cursor = real; ; cursor = dirname(cursor)) {
     const { uid: owner, mode } = statSync(cursor);
     const shared = (mode & 0o022) !== 0;
-    if (cursor === real ? owner !== uid || shared
+    if (cursor === real && isOutput ? owner !== uid || shared
       : (owner !== uid && owner !== 0) || (shared && (mode & 0o1000) === 0)) {
       throw new Error('output_path_not_private');
     }
@@ -580,7 +595,7 @@ function appendHistory(text) {
   } finally {
     closeSync(fd);
   }
-  fsyncDirectory(pinned.real);
+  fsyncPinned();
 }
 
 const TEMPORARY = /^\.latest\.json\.([1-9][0-9]*)\.[0-9a-f]{16}\.tmp$/;
@@ -589,7 +604,8 @@ function processAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return error.code === 'EPERM';
+    // Only a confirmed missing process counts as dead.
+    return error.code !== 'ESRCH';
   }
 }
 
@@ -630,6 +646,8 @@ function replaceAtomically(path, text) {
     assertPinned();
     renameSync(temporary, path);
     pending = false;
+    fsyncPinned();
+    assertPinned();
   } finally {
     if (pending) {
       try {
@@ -638,7 +656,6 @@ function replaceAtomically(path, text) {
       } catch { /* the original error is reported */ }
     }
   }
-  fsyncDirectory(dirname(path));
 }
 
 function publishReport() {
@@ -655,6 +672,8 @@ function publishReport() {
     // The verdict still reaches stdout. Durable publication of this run was not confirmed.
     report.errors.push('report publication failed');
     process.exitCode = 1;
+  } finally {
+    unpinOutputDirectory();
   }
   return wantJson ? JSON.stringify(report) + '\n'
     : `codeql-conflict-scan ${report.status}: swept ${report.repos_swept}/${report.repos_active} active repos in ${Object.keys(report.orgs).length} orgs; default-setup=${report.default_setup_configured} advanced=${report.advanced_workflow} conflicts=${report.conflicts.length} unswept=${report.unswept.length} unreadable=${report.unreadable.length}\n`;
