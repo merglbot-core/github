@@ -3,9 +3,10 @@
 Called by codeql-conflict-scan.mjs as `python3 -I codeql_report_publish.py ...` with a JSON
 object {"latest": <report text>, "history": <one history record without newline>} on stdin.
 
-Every operation is relative to a directory descriptor (dir_fd), so no path is resolved again
-after it was checked: a redirect of the output path during publication cannot move a write,
-create, rename or unlink into another directory.
+Every report write, create, rename and unlink, and the walk to the output directory, is relative
+to a directory descriptor (dir_fd), so a redirect of the output path during publication cannot
+move any of them into another directory. Only the identity checks of the installation scope and
+of the scheduled directory stat a path.
 
 Threat model: one writer per output directory (the launchd job runs one instance; the
 installation canary uses a separate isolated directory). The output directory is owned by this
@@ -15,7 +16,8 @@ path, is owned by this user or root and writable by others only when sticky.
 Order: one history record is appended first, then latest.json is replaced atomically
 (exclusive temporary file, fsync, rename, directory fsync). A reader sees the complete old or
 the complete new latest.json. A final history line left incomplete by an interrupted run is
-terminated before the next record.
+repaired before the next record: a complete record without its newline is terminated, an
+incomplete fragment is cut off, so every line stays parseable.
 
 Exit 0 when the report is durable; otherwise exit 1 with one error code on stderr.
 """
@@ -107,6 +109,8 @@ def open_output_directory(path):
                 _check_ancestor(st)
             else:
                 _check_output(st)
+        # A final symlink may end on a directory checked only as an ancestor (for example "/").
+        _check_output(os.fstat(fd))
         return fd
     except BaseException:
         os.close(fd)
@@ -132,6 +136,28 @@ def check_report_names(dir_fd, scope):
             raise PublishError("output_aliases_installation_scope")
 
 
+TAIL_LIMIT = 1 << 20
+
+
+def _repair_history_tail(fd, size):
+    """Return the prefix this record needs after an interrupted earlier append."""
+    if not size or os.pread(fd, 1, size - 1) == b"\n":
+        return b""
+    start = max(0, size - TAIL_LIMIT)
+    tail = os.pread(fd, size - start, start)
+    cut = tail.rfind(b"\n")
+    if cut >= 0 or start == 0:
+        fragment = tail[cut + 1:]
+        try:
+            json.loads(fragment)
+            return b"\n"
+        except ValueError:
+            os.ftruncate(fd, start + cut + 1)
+            return b""
+    # No line start within the limit: the tail cannot be a single valid record.
+    raise PublishError("history_tail_unreadable")
+
+
 def append_history(dir_fd, record):
     flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
     fd = os.open("history.jsonl", flags, 0o600, dir_fd=dir_fd)
@@ -142,9 +168,9 @@ def append_history(dir_fd, record):
         # A second name (for example the scheduled history or latest.json) is never written.
         if history.st_nlink != 1:
             raise PublishError("history_has_other_links")
-        prefix = b""
-        if history.st_size and os.pread(fd, 1, history.st_size - 1) != b"\n":
-            prefix = b"\n"
+        # The publisher keeps the history private, also when an older scanner created it.
+        os.fchmod(fd, 0o600)
+        prefix = _repair_history_tail(fd, history.st_size)
         data = prefix + record.encode() + b"\n"
         # One append: a short write is a failed publication, never a continued write.
         if os.write(fd, data) != len(data):

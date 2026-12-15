@@ -352,6 +352,25 @@ require('node:module').syncBuiltinESMExports();
         self.assertIn("report publication failed", report["errors"])
         self.assertEqual(list(self.output.iterdir()), [])
 
+    def test_publisher_never_receives_the_token(self):
+        import shutil
+        real = shutil.which("python3")
+        recorded = self.root / "publisher-env.json"
+        wrapper = self.bin / "python3"
+        wrapper.write_text(f"""#!/bin/sh
+"{real}" -I -c 'import json, os, sys; json.dump(dict(os.environ), open(sys.argv[1], "w"))' "{recorded}"
+exec "{real}" "$@"
+""")
+        wrapper.chmod(0o755)
+        try:
+            result = self.run_scanner()
+        finally:
+            wrapper.unlink()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        env = json.loads(recorded.read_text())
+        self.assertNotIn("GH_TOKEN", env)
+        self.assertNotIn("GITHUB_TOKEN", env)
+
     def test_exact_installation_scope_scans_without_user_or_org_discovery(self):
         result = self.run_scanner()
         self.assertEqual(result.returncode, 0, result.stderr)

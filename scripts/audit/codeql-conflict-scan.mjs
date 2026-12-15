@@ -14,9 +14,10 @@
 //
 // Output: ~/.merglbot/codeql-conflict/latest.json (+ history jsonl). Exit codes:
 //   0 = swept, no conflict     2 = conflict(s) found     1 = scan, report publication or output delivery incomplete
-// The report is published by codeql_report_publish.py: every file operation is relative to a
-// pinned directory descriptor (history first, then an atomic latest.json replace). When the
-// report cannot be made durable, the verdict still reaches stdout and the exit code is 1.
+// The report is published by codeql_report_publish.py: report writes, the rename and temporary
+// cleanup are relative to a pinned directory descriptor (history first, then an atomic
+// latest.json replace). When publication fails after collection, the verdict still reaches
+// stdout and the exit code is 1; the startup isolation check fails before any request.
 // A partial sweep is reported as status=DEGRADED with the unswept repos named; it is
 // NOT a clean zero. The autonomy digest renders this file and flags staleness.
 //
@@ -28,6 +29,7 @@ import { readFileSync,
   mkdtempSync, chmodSync, rmSync, existsSync, lstatSync, realpathSync, fstatSync, writeSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve, dirname, basename } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // A reader may stop consuming either stream. The collector still records its own verdict.
 function handleStreamError(error) {
@@ -193,7 +195,7 @@ function gh(ghArgs, { retry404 = false } = {}) {
 function workflowStructure(body) {
   // Psych projects parsed YAML; comments cannot masquerade as steps.
   // Keep the parser's environment and output bounded and never pass it the token.
-  const parsed = execFileSync('ruby', [new URL('./codeql_workflow_probe.rb', import.meta.url).pathname], {
+  const parsed = execFileSync('ruby', [fileURLToPath(new URL('./codeql_workflow_probe.rb', import.meta.url))], {
     input: body, encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024,
     env: { PATH: process.env.PATH || '/usr/bin:/bin' },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -468,11 +470,16 @@ function publishReport() {
     latest: JSON.stringify(report, null, 2) + '\n',
     history: JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }),
   });
-  const publisher = [ '-I', new URL('./codeql_report_publish.py', import.meta.url).pathname, '--output-dir', OUT_DIR ];
-  if (scopeFile) publisher.push('--installation-scope', resolve(scopeFile), '--scheduled-dir', SCHEDULED_DIR);
+  const publisher = ['-I', fileURLToPath(new URL('./codeql_report_publish.py', import.meta.url)), '--output-dir', OUT_DIR];
+  // The scanner and the publisher share the working directory, so the scope path is passed as given.
+  if (scopeFile) publisher.push('--installation-scope', scopeFile, '--scheduled-dir', SCHEDULED_DIR);
   try {
     validateOutputIsolation();
-    execFileSync('python3', publisher, { input: payload, stdio: ['pipe', 'ignore', 'ignore'], timeout: 30000 });
+    // The publisher needs only local files and stdin; it never receives the token.
+    execFileSync('python3', publisher, {
+      input: payload, stdio: ['pipe', 'ignore', 'ignore'], timeout: 30000,
+      env: { PATH: process.env.PATH || '/usr/bin:/bin' },
+    });
   } catch {
     // The verdict still reaches stdout. Durable publication of this run was not confirmed.
     report.errors.push('report publication failed');

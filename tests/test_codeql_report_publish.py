@@ -44,12 +44,39 @@ class ReportPublishTest(unittest.TestCase):
         self.assertEqual((self.out / "history.jsonl").read_text(), '{"n":1}\n{"n":2}\n')
         self.assertEqual(stat.S_IMODE(self.out.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE((self.out / "latest.json").stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((self.out / "history.jsonl").stat().st_mode), 0o600)
 
-    def test_incomplete_history_line_is_terminated_first(self):
+    def test_history_from_an_older_scanner_becomes_private(self):
         self.out.mkdir(mode=0o700)
-        (self.out / "history.jsonl").write_bytes(b'{"at":"torn')
+        (self.out / "history.jsonl").write_text('{"n":0}\n')
+        os.chmod(self.out / "history.jsonl", 0o644)
+        self.publish()
+        self.assertEqual(stat.S_IMODE((self.out / "history.jsonl").stat().st_mode), 0o600)
+
+    def test_incomplete_history_fragment_is_cut_off(self):
+        self.out.mkdir(mode=0o700)
+        (self.out / "history.jsonl").write_bytes(b'{"at":"old"}\n{"at":"torn')
         self.publish(history='{"at":"next"}')
-        self.assertEqual((self.out / "history.jsonl").read_bytes(), b'{"at":"torn\n{"at":"next"}\n')
+        self.assertEqual((self.out / "history.jsonl").read_bytes(), b'{"at":"old"}\n{"at":"next"}\n')
+
+    def test_complete_record_without_newline_is_kept(self):
+        self.out.mkdir(mode=0o700)
+        (self.out / "history.jsonl").write_bytes(b'{"at":"old"}')
+        self.publish(history='{"at":"next"}')
+        lines = (self.out / "history.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line)["at"] for line in lines], ["old", "next"])
+
+    def test_final_symlink_to_dot_in_a_shared_sticky_directory_is_refused(self):
+        # After "link" -> "." no component remains and the descriptor is the sticky parent,
+        # which was checked only as an ancestor.
+        sticky = self.root / "sticky"
+        sticky.mkdir()
+        (sticky / "link").symlink_to(".")
+        os.chmod(sticky, 0o1777)
+        self.out = sticky / "link"
+        with self.assertRaisesRegex(publisher.PublishError, "output_path_not_private"):
+            self.publish()
+        self.assertEqual(self.names(sticky), ["link"])
 
     def assert_failure_keeps_previous(self, code=None, **patches):
         self.publish("old\n", '{"n":1}')
@@ -104,6 +131,10 @@ class ReportPublishTest(unittest.TestCase):
             return real_write(fd, bytes(data)[: len(data) // 2]) if fd in history else real_write(fd, data)
         self.assert_failure_keeps_previous("short_write", open=opener, write=writer, close=closer)
         self.assertFalse((self.out / "history.jsonl").read_bytes().endswith(b"\n"))
+        # The next run cuts the fragment off, so every line parses again.
+        self.publish("newer\n", '{"n":3}')
+        lines = (self.out / "history.jsonl").read_text().splitlines()
+        self.assertEqual([json.loads(line)["n"] for line in lines], [1, 3])
 
     def test_failed_history_open_leaves_both_files(self):
         real_open = os.open
