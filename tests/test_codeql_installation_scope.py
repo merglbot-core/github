@@ -471,6 +471,55 @@ fs.openSync = function(path, flags) {
         self.assertEqual(latest.read_bytes(), previous)
         json.loads(latest.read_text())
 
+    def test_short_history_write_fails_without_replacing_latest(self):
+        self.assertEqual(self.run_scanner().returncode, 0)
+        previous = (self.output / "latest.json").read_bytes()
+        preload = self._fs_failure_preload("short-history-write", """
+const open = fs.openSync;
+const close = fs.closeSync;
+const write = fs.writeSync;
+const history = new Set();
+fs.openSync = function(path) {
+  const fd = open.apply(this, arguments);
+  if (String(path).endsWith('history.jsonl')) history.add(fd);
+  return fd;
+};
+fs.closeSync = function(fd) {
+  history.delete(fd);
+  return close.apply(this, arguments);
+};
+fs.writeSync = function(fd, bytes, offset, length, position) {
+  if (history.has(fd)) return write(fd, bytes, offset, Math.floor(length / 2), position);
+  return write.apply(this, arguments);
+};""")
+        result = self.run_scanner(preload=preload)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
+        self.assertEqual((self.output / "latest.json").read_bytes(), previous)
+        self.assertFalse((self.output / "history.jsonl").read_bytes().endswith(b"\n"))
+        self.assertFalse((self.output / ".publish.lock").exists())
+
+    def test_history_with_another_link_is_not_written(self):
+        scheduled = self.root / "scheduled-history.jsonl"
+        scheduled.write_text("sentinel\n")
+        self.output.mkdir()
+        os.link(scheduled, self.output / "history.jsonl")
+        result = self.run_scanner()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(scheduled.read_text(), "sentinel\n")
+        self.assertFalse((self.output / "latest.json").exists())
+
+    def test_lock_of_a_dead_writer_is_taken_over_and_foreign_lock_fails(self):
+        self.output.mkdir()
+        lock = self.output / ".publish.lock"
+        lock.write_text("999999\n")
+        self.assertEqual(self.run_scanner().returncode, 0)
+        self.assertFalse(lock.exists())
+        lock.write_text("not a lock\n")
+        result = self.run_scanner()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(lock.read_text(), "not a lock\n")
+
     def test_orphaned_temporary_of_a_dead_writer_is_removed(self):
         self.output.mkdir()
         dead = self.output / ".latest.json.999999.0123456789abcdef.tmp"

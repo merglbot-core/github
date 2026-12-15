@@ -492,17 +492,55 @@ function fsyncDirectory(path) {
 // The output directory's own entry is synced on every run, because an earlier run may have
 // been interrupted between creating it and syncing its parent.
 function ensureOutputDirectory() {
-  const created = [];
-  for (let cursor = OUT_DIR; !existsSync(cursor); cursor = dirname(cursor)) {
-    if (dirname(cursor) === cursor) break;
-    created.unshift(cursor);
-  }
   mkdirSync(OUT_DIR, { recursive: true });
-  const parents = new Set([...created.map(path => dirname(path)), dirname(OUT_DIR)]);
-  for (const path of parents) fsyncDirectory(path);
+  // An earlier run may have created several levels and stopped before syncing them, so
+  // every entry on the path to the root is synced, not only the ones created now.
+  for (let cursor = OUT_DIR; dirname(cursor) !== cursor; cursor = dirname(cursor)) {
+    fsyncDirectory(dirname(cursor));
+  }
 }
 
-// The history file is never followed through a symlink and never shares latest.json's inode.
+const LOCK = join(OUT_DIR, '.publish.lock');
+const LOCK_OWNER = /^([1-9][0-9]*)\n$/;
+function pause(milliseconds) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+}
+
+// One writer publishes at a time. A lock left by a dead writer is removed; any other content
+// (for example a file the run does not own) keeps the lock and fails the publication.
+function acquirePublishLock() {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      const fd = openSync(LOCK, 'wx', 0o600);
+      try { writeAll(fd, `${process.pid}\n`); } finally { closeSync(fd); }
+      return;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+    let owner = null;
+    try {
+      if (lstatSync(LOCK).isFile()) owner = LOCK_OWNER.exec(readFileSync(LOCK, 'utf8'));
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      continue;
+    }
+    if (owner && !processAlive(Number(owner[1]))) {
+      try { unlinkSync(LOCK); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      continue;
+    }
+    if (Date.now() > deadline) throw new Error('publish_lock_busy');
+    pause(50);
+  }
+}
+
+function releasePublishLock() {
+  try {
+    if (readFileSync(LOCK, 'utf8') === `${process.pid}\n`) unlinkSync(LOCK);
+  } catch { /* nothing left to release */ }
+}
+
+// The history file is never followed through a symlink and has no other link.
 // A final line left incomplete by an interrupted run is terminated first, so this run's line
 // stays parseable on its own. The record is written by one append; a short write is a failed
 // publication rather than a continued write that a concurrent appender could interleave.
@@ -511,6 +549,8 @@ function appendHistory(text) {
   const fd = openSync(HISTORY, flags, 0o600);
   try {
     const history = fstatSync(fd);
+    // A second name for the history (for example the scheduled history) is never written.
+    if (history.nlink !== 1) throw new Error('history_has_other_links');
     try {
       const latest = lstatSync(LATEST);
       if (latest.dev === history.dev && latest.ino === history.ino) throw new Error('history_aliases_latest');
@@ -590,9 +630,14 @@ function publishReport() {
   try {
     validateOutputIsolation();
     ensureOutputDirectory();
-    removeOrphanedTemporaries();
-    appendHistory( JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
-    replaceAtomically(LATEST, JSON.stringify(report, null, 2) + '\n');
+    acquirePublishLock();
+    try {
+      removeOrphanedTemporaries();
+      appendHistory(JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
+      replaceAtomically(LATEST, JSON.stringify(report, null, 2) + '\n');
+    } finally {
+      releasePublishLock();
+    }
   } catch {
     // The verdict still reaches stdout. Durable publication of this run was not confirmed.
     report.errors.push('report publication failed');
