@@ -285,6 +285,21 @@ require('node:module').syncBuiltinESMExports();
                 self.assertEqual((self.output / "latest.json").read_text(), previous)
                 self.assertEqual([p.name for p in self.output.iterdir() if p.name.endswith(".tmp")], [])
 
+    def test_unreadable_output_directory_keeps_the_previous_report(self):
+        self.output.mkdir()
+        previous = '{"status": "PREVIOUS"}\n'
+        (self.output / "latest.json").write_text(previous)
+        os.chmod(self.output, 0o300)
+        try:
+            if os.access(self.output, os.R_OK):
+                self.skipTest("this identity can read a 0300 directory")
+            result = self.run_scanner()
+        finally:
+            os.chmod(self.output, 0o700)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.output / "latest.json").read_text(), previous)
+        self.assertEqual([p.name for p in self.output.iterdir() if p.name.endswith(".tmp")], [])
+
     def test_read_only_report_is_not_replaced(self):
         self.output.mkdir()
         previous = '{"status": "PREVIOUS"}\n'
@@ -325,10 +340,12 @@ require('node:module').syncBuiltinESMExports();
 const fs = require('node:fs');
 const cp = require('node:child_process');
 let publishing = false;
-const open = fs.openSync;
-fs.openSync = function(path, ...rest) {
-  if (String(path).endsWith('.tmp')) publishing = true;
-  return open.call(this, path, ...rest);
+const mkdir = fs.mkdirSync;
+fs.mkdirSync = function(...args) {
+  // Publication starts with creating the output directory.
+  publishing = true;
+  process.stderr.write('publication-started\\n');
+  return mkdir.apply(this, args);
 };
 for (const name of ['execFileSync', 'execSync', 'spawnSync', 'execFile', 'exec', 'spawn', 'fork']) {
   const real = cp[name];
@@ -341,6 +358,7 @@ require('node:module').syncBuiltinESMExports();
 """)
         result = self.run_scanner(preload=preload)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("publication-started", result.stderr)
         self.assertNotIn("helper-called", result.stderr)
 
     def test_non_regular_report_name_is_refused(self):

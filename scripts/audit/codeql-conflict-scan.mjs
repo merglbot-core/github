@@ -493,7 +493,19 @@ function replaceLatest(text) {
       closeSync(check);
     }
   }
-  const temp = join(OUT_DIR, `.latest.json.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
+  // The directory is opened before anything changes, so a missing read permission fails while
+  // the previous report is still in place.
+  const dir = openSync(OUT_DIR, 'r');
+  try {
+    const temp = join(OUT_DIR, `.latest.json.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
+    replaceThrough(temp, text);
+    fsyncSync(dir);
+  } finally {
+    closeSync(dir);
+  }
+}
+
+function replaceThrough(temp, text) {
   const fd = openSync(temp, 'wx', 0o600);
   let renamed = false;
   try {
@@ -514,12 +526,6 @@ function replaceLatest(text) {
         process.stderr.write(`codeql-conflict-scan: temporary report not removed: ${temp}\n`);
       }
     }
-  }
-  const dir = openSync(OUT_DIR, 'r');
-  try {
-    fsyncSync(dir);
-  } finally {
-    closeSync(dir);
   }
 }
 
