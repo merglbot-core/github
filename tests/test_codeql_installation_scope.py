@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 import stat
 from pathlib import Path
 import subprocess
@@ -289,10 +290,46 @@ require('node:module').syncBuiltinESMExports();
         previous = '{"status": "PREVIOUS"}\n'
         (self.output / "latest.json").write_text(previous)
         os.chmod(self.output / "latest.json", 0o444)
+        if os.access(self.output / "latest.json", os.W_OK):
+            self.skipTest("this identity can write a 0444 file")
         result = self.run_scanner()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((self.output / "latest.json").read_text(), previous)
         self.assertEqual([p.name for p in self.output.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_report_is_private_under_any_umask_and_inherited_acl(self):
+        self.output.mkdir()
+        if sys.platform == "darwin":
+            subprocess.run(["/bin/chmod", "+a", "everyone allow read,file_inherit", str(self.output)], check=True)
+        # The temporary report is created under a umask that removes the owner's write bit
+        # (applied around that one call, so the gh fixtures keep working).
+        preload = self.root / "umask.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const open = fs.openSync;
+fs.openSync = function(path, ...rest) {
+  if (!String(path).endsWith('.tmp')) return open.call(this, path, ...rest);
+  const previous = process.umask(0o277);
+  try { return open.call(this, path, ...rest); } finally { process.umask(previous); }
+};
+require('node:module').syncBuiltinESMExports();
+""")
+        result = self.run_scanner(preload=preload)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        latest = self.output / "latest.json"
+        self.assertEqual(stat.S_IMODE(latest.stat().st_mode), 0o600)
+        if sys.platform == "darwin":
+            listing = subprocess.run(["/bin/ls", "-le", str(latest)], capture_output=True, text=True).stdout
+            self.assertNotIn("everyone", listing)
+        # The next run can replace it again.
+        self.assertEqual(self.run_scanner(preload=preload).returncode, 0)
+
+    def test_non_regular_report_name_is_refused(self):
+        self.output.mkdir()
+        os.mkfifo(self.output / "latest.json")
+        result = self.run_scanner()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(stat.S_ISFIFO((self.output / "latest.json").lstat().st_mode))
 
     def test_scheduled_symlinked_report_is_not_replaced(self):
         target = self.root / "elsewhere.json"

@@ -23,7 +23,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync,
   mkdtempSync, chmodSync, rmSync, existsSync, lstatSync, realpathSync, fstatSync, writeSync,
-  openSync, closeSync, fsyncSync, renameSync, unlinkSync, constants } from 'node:fs';
+  openSync, closeSync, fsyncSync, fchmodSync, renameSync, unlinkSync, constants } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve, dirname, basename } from 'node:path';
@@ -465,8 +465,8 @@ function collect() {
 
 // Replace latest.json atomically: a reader sees the complete old or the complete new report,
 // never a partly written one. The new report is always private: an exclusive temporary file in
-// the same directory, mode 0600 and owned by the scanning user, so no mode, owner or access
-// control list of an earlier file can widen access to it. A symlinked latest.json is refused, and
+// the same directory, mode 0600 and owned by the scanning user, with any access control entries
+// inherited on macOS removed, so no mode, owner or access control list can widen access to it. A symlinked latest.json is refused, and
 // an existing report must be writable, as for the former direct write. The temporary file is
 // synced before the rename and the directory after it; on macOS Node's fsync uses F_FULLFSYNC. A
 // failure before the rename keeps the previous latest.json and removes only a temporary file
@@ -480,6 +480,8 @@ function replaceLatest(text) {
     if (error.code !== 'ENOENT') throw error;
   }
   if (previous?.isSymbolicLink()) throw new Error('output_file_symlink_denied');
+  // A FIFO, socket or directory under the report name is never opened or replaced.
+  if (previous && !previous.isFile()) throw new Error('output_file_not_regular');
   // The former direct write needed write access to the report; the replacement keeps that.
   if (previous) closeSync(openSync(LATEST, constants.O_WRONLY | constants.O_NOFOLLOW));
   const temp = join(OUT_DIR, `.latest.json.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
@@ -487,6 +489,10 @@ function replaceLatest(text) {
   let renamed = false;
   try {
     try {
+      // Exactly 0600 whatever the umask, and on macOS without access control entries inherited
+      // from the directory, before any content is written.
+      fchmodSync(fd, 0o600);
+      if (process.platform === 'darwin') execFileSync('/bin/chmod', ['-N', temp], { stdio: 'ignore' });
       writeFileSync(fd, text);
       fsyncSync(fd);
     } finally {
