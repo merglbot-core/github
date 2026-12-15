@@ -23,7 +23,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync,
   mkdtempSync, chmodSync, rmSync, existsSync, lstatSync, realpathSync, fstatSync, writeSync,
-  openSync, closeSync, fsyncSync, fchmodSync, fchownSync, renameSync, unlinkSync, constants } from 'node:fs';
+  openSync, closeSync, fsyncSync, renameSync, unlinkSync, constants } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve, dirname, basename } from 'node:path';
@@ -464,35 +464,30 @@ function collect() {
 }
 
 // Replace latest.json atomically: a reader sees the complete old or the complete new report,
-// never a partly written one. The temporary file sits in the same directory, is created
-// exclusively, takes the owner, group and permission bits of the report it replaces (or the
-// default mode under the umask for a new report; a replacement whose owner or group cannot be
-// kept is refused) and is synced before the rename. An existing report must be writable, as for
-// the former direct write. Access control lists on the old file are not carried over; the directory is synced after it. On macOS Node's
-// fsync uses F_FULLFSYNC. A failure before the rename keeps the previous latest.json and removes
-// the temporary file; a failed directory sync after it leaves the new report visible without
+// never a partly written one. The new report is always private: an exclusive temporary file in
+// the same directory, mode 0600 and owned by the scanning user, so no mode, owner or access
+// control list of an earlier file can widen access to it. A symlinked latest.json is refused, and
+// an existing report must be writable, as for the former direct write. The temporary file is
+// synced before the rename and the directory after it; on macOS Node's fsync uses F_FULLFSYNC. A
+// failure before the rename keeps the previous latest.json and removes only a temporary file
+// this run created; a failed directory sync after it leaves the new report visible without
 // confirmed durability. Path redirection and canary isolation are unchanged (#1133).
 function replaceLatest(text) {
-  let mode = 0o666 & ~process.umask();
   let previous = null;
   try {
     previous = lstatSync(LATEST);
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
-  if (previous) {
-    // The former direct write needed write access to the report; the replacement keeps that.
-    closeSync(openSync(LATEST, constants.O_WRONLY));
-    mode = previous.mode & 0o777;
-  }
+  if (previous?.isSymbolicLink()) throw new Error('output_file_symlink_denied');
+  // The former direct write needed write access to the report; the replacement keeps that.
+  if (previous) closeSync(openSync(LATEST, constants.O_WRONLY | constants.O_NOFOLLOW));
   const temp = join(OUT_DIR, `.latest.json.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
   const fd = openSync(temp, 'wx', 0o600);
   let renamed = false;
   try {
     try {
-      if (previous) fchownSync(fd, previous.uid, previous.gid);
       writeFileSync(fd, text);
-      fchmodSync(fd, mode);
       fsyncSync(fd);
     } finally {
       closeSync(fd);

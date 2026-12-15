@@ -252,8 +252,8 @@ else:
             self.assertEqual(json.loads(reader.read())["status"], "OK")
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(json.loads((self.output / "latest.json").read_text())["status"], "CONFLICT")
-        # The replacement keeps the mode the report had.
-        self.assertEqual(stat.S_IMODE((self.output / "latest.json").stat().st_mode), 0o640)
+        # The new report is always private, whatever mode the old one had.
+        self.assertEqual(stat.S_IMODE((self.output / "latest.json").stat().st_mode), 0o600)
         self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["history.jsonl", "latest.json"])
         self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 2)
 
@@ -294,21 +294,18 @@ require('node:module').syncBuiltinESMExports();
         self.assertEqual((self.output / "latest.json").read_text(), previous)
         self.assertEqual([p.name for p in self.output.iterdir() if p.name.endswith(".tmp")], [])
 
-    def test_report_whose_group_cannot_be_kept_is_not_replaced(self):
-        preload = self.root / "chown-fails.cjs"
-        preload.write_text("""
-const fs = require('node:fs');
-fs.fchownSync = () => { const e = new Error('injected-chown'); e.code = 'EPERM'; throw e; };
-require('node:module').syncBuiltinESMExports();
-""")
-        self.output.mkdir()
-        previous = '{"status": "PREVIOUS"}\n'
-        (self.output / "latest.json").write_text(previous)
-        result = self.run_scanner(preload=preload)
+    def test_scheduled_symlinked_report_is_not_replaced(self):
+        target = self.root / "elsewhere.json"
+        target.write_text('{"status": "PREVIOUS"}\n')
+        os.chmod(target, 0o600)
+        report_dir = self.root / ".merglbot" / "codeql-conflict"
+        report_dir.mkdir(parents=True)
+        (report_dir / "latest.json").symlink_to(target)
+        result = self.run_scanner(installation=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("injected-chown", result.stderr)
-        self.assertEqual((self.output / "latest.json").read_text(), previous)
-        self.assertEqual([p.name for p in self.output.iterdir() if p.name.endswith(".tmp")], [])
+        self.assertTrue((report_dir / "latest.json").is_symlink())
+        self.assertEqual(target.read_text(), '{"status": "PREVIOUS"}\n')
+        self.assertEqual([p.name for p in report_dir.iterdir() if p.name.endswith(".tmp")], [])
 
     def test_existing_temporary_name_is_never_removed(self):
         preload = self.root / "foreign-temp.cjs"
