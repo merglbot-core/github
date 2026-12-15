@@ -23,7 +23,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync,
   mkdtempSync, chmodSync, rmSync, existsSync, lstatSync, realpathSync, fstatSync, writeSync,
-  openSync, closeSync, fsyncSync, fchmodSync, renameSync, unlinkSync, constants } from 'node:fs';
+  openSync, closeSync, fsyncSync, fchmodSync, renameSync, rmdirSync, constants } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve, dirname, basename } from 'node:path';
@@ -464,14 +464,16 @@ function collect() {
 }
 
 // Replace latest.json atomically: a reader sees the complete old or the complete new report,
-// never a partly written one. The new report is always private: an exclusive temporary file in
-// the same directory, mode 0600 and owned by the scanning user, with any access control entries
-// inherited on macOS removed, so no mode, owner or access control list can widen access to it. A symlinked latest.json is refused, and
-// an existing report must be writable, as for the former direct write. The temporary file is
-// synced before the rename and the directory after it; on macOS Node's fsync uses F_FULLFSYNC. A
-// failure before the rename keeps the previous latest.json and removes only a temporary file
-// this run created; a failed directory sync after it leaves the new report visible without
-// confirmed durability. Path redirection and canary isolation are unchanged (#1133).
+// never a partly written one. The new report is always private (mode 0600, owned by the scanning
+// user, no access control entries): it is written in a fresh private working directory inside
+// the output directory, whose own inherited access control entries are removed and mode set to
+// 0700 before the file is created, so no other user can open the file at any point. It is then
+// synced and renamed over latest.json, and the output directory is synced; on macOS Node's fsync
+// uses F_FULLFSYNC. A symlinked or non-regular latest.json is refused, and an existing report
+// must be writable, as for the former direct write. A failure before the rename keeps the
+// previous report and removes only what this run created; a failed directory sync after it
+// leaves the new report visible without confirmed durability. Path redirection and canary
+// isolation are unchanged (#1133).
 function replaceLatest(text) {
   let previous = null;
   try {
@@ -480,19 +482,26 @@ function replaceLatest(text) {
     if (error.code !== 'ENOENT') throw error;
   }
   if (previous?.isSymbolicLink()) throw new Error('output_file_symlink_denied');
-  // A FIFO, socket or directory under the report name is never opened or replaced.
   if (previous && !previous.isFile()) throw new Error('output_file_not_regular');
-  // The former direct write needed write access to the report; the replacement keeps that.
-  if (previous) closeSync(openSync(LATEST, constants.O_WRONLY | constants.O_NOFOLLOW));
-  const temp = join(OUT_DIR, `.latest.json.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
-  const fd = openSync(temp, 'wx', 0o600);
+  if (previous) {
+    // Write access as for the former direct write; never blocks and never opens a FIFO swapped in.
+    const check = openSync(LATEST, constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (!fstatSync(check).isFile()) throw new Error('output_file_not_regular');
+    } finally {
+      closeSync(check);
+    }
+  }
+  const work = join(OUT_DIR, `.latest.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
+  mkdirSync(work, 0o700);
+  const temp = join(work, 'latest.json');
   let renamed = false;
   try {
+    chmodSync(work, 0o700);
+    if (process.platform === 'darwin') execFileSync('/bin/chmod', ['-N', work], { stdio: 'ignore' });
+    const fd = openSync(temp, 'wx', 0o600);
     try {
-      // Exactly 0600 whatever the umask, and on macOS without access control entries inherited
-      // from the directory, before any content is written.
       fchmodSync(fd, 0o600);
-      if (process.platform === 'darwin') execFileSync('/bin/chmod', ['-N', temp], { stdio: 'ignore' });
       writeFileSync(fd, text);
       fsyncSync(fd);
     } finally {
@@ -501,13 +510,12 @@ function replaceLatest(text) {
     renameSync(temp, LATEST);
     renamed = true;
   } finally {
-    if (!renamed) {
-      try {
-        unlinkSync(temp);
-      } catch (error) {
-        // The original failure is reported; a temporary file that cannot be removed is named too.
-        if (error.code !== 'ENOENT') process.stderr.write(`codeql-conflict-scan: temporary report not removed: ${temp}\n`);
-      }
+    // Only the working directory this run created, and the file in it, are removed.
+    try {
+      if (!renamed) rmSync(temp, { force: true });
+      rmdirSync(work);
+    } catch {
+      process.stderr.write(`codeql-conflict-scan: temporary report not removed: ${work}\n`);
     }
   }
   const dir = openSync(OUT_DIR, 'r');
