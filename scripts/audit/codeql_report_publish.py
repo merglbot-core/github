@@ -58,25 +58,38 @@ def _fsync(fd):
     os.fsync(fd)
 
 
-def open_output_directory(path):
+def _identity(st):
+    return (st.st_dev, st.st_ino)
+
+
+def open_output_directory(path, forbidden=None):
     """Walk the absolute path component by component and return a descriptor of the output.
 
-    Missing components are created 0700 under their checked parent. A symlink component is
-    followed only when it is owned by this user or root and lies in a checked directory.
+    The walk keeps a stack of checked directory descriptors, so ".." in a symlink target steps
+    back to an already checked directory. Missing components are created 0700 under their
+    checked parent. A symlink component is followed only when it is owned by this user or root
+    and lies in a checked directory. `forbidden(fd, name)` is asked before every component is
+    entered or created and refuses the walk (used to keep the canary out of the scheduled
+    directory, also before that directory or a report name inside it exists).
     """
     if not os.path.isabs(path):
         raise PublishError("output_path_not_absolute")
     pending = [part for part in path.split("/") if part not in ("", ".")]
     if ".." in pending or not pending:
         raise PublishError("output_path_not_normalized")
-    fd = os.open("/", DIR_FLAGS)
+    stack = [os.open("/", DIR_FLAGS)]
     hops = 0
     try:
-        _check_ancestor(os.fstat(fd))
+        _check_ancestor(os.fstat(stack[-1]))
         while pending:
             name = pending.pop(0)
+            fd = stack[-1]
             if name == "..":
-                raise PublishError("output_path_not_normalized")
+                if len(stack) > 1:
+                    os.close(stack.pop())
+                continue
+            if forbidden is not None:
+                forbidden(fd, name)
             try:
                 child = os.open(name, DIR_FLAGS, dir_fd=fd)
             except FileNotFoundError:
@@ -93,28 +106,52 @@ def open_output_directory(path):
                 if hops > MAX_SYMLINKS or entry.st_uid not in (os.getuid(), 0):
                     raise PublishError("output_path_symlink_denied")
                 target = os.readlink(name, dir_fd=fd)
-                parts = [part for part in target.split("/") if part not in ("", ".")]
-                if ".." in parts:
-                    raise PublishError("output_path_symlink_denied")
                 if target.startswith("/"):
-                    os.close(fd)
-                    fd = os.open("/", DIR_FLAGS)
-                    _check_ancestor(os.fstat(fd))
-                pending = parts + pending
+                    while len(stack) > 1:
+                        os.close(stack.pop())
+                pending = [part for part in target.split("/") if part not in ("", ".")] + pending
                 continue
-            os.close(fd)
-            fd = child
-            st = os.fstat(fd)
+            stack.append(child)
+            st = os.fstat(child)
             if pending:
                 _check_ancestor(st)
             else:
                 _check_output(st)
-        # A final symlink may end on a directory checked only as an ancestor (for example "/").
-        _check_output(os.fstat(fd))
+        fd = stack.pop()
+        try:
+            # A final symlink may end on a directory checked only as an ancestor (for example "/").
+            _check_output(os.fstat(fd))
+            if forbidden is not None:
+                forbidden(fd, None)
+        except BaseException:
+            os.close(fd)
+            raise
         return fd
-    except BaseException:
-        os.close(fd)
-        raise
+    finally:
+        for fd in stack:
+            os.close(fd)
+
+
+def _isolation_guard(scheduled_dir):
+    """Refuse entering, creating or ending in the scheduled directory or a name under it."""
+    scheduled_dir = os.path.abspath(scheduled_dir)
+    try:
+        scheduled = _identity(os.stat(scheduled_dir))
+    except FileNotFoundError:
+        scheduled = None
+    try:
+        parent = _identity(os.stat(os.path.dirname(scheduled_dir)))
+    except FileNotFoundError:
+        parent = None
+    base = os.path.basename(scheduled_dir).casefold()
+
+    def forbidden(fd, name):
+        here = _identity(os.fstat(fd))
+        if scheduled is not None and here == scheduled:
+            raise PublishError("output_must_be_isolated")
+        if name is not None and parent is not None and here == parent and name.casefold() == base:
+            raise PublishError("output_must_be_isolated")
+    return forbidden
 
 
 def _entry(dir_fd, name):
@@ -239,16 +276,9 @@ def publish(output_dir, latest, history, scope_file=None, scheduled_dir=None):
             scope = os.stat(scope_file)
         except FileNotFoundError:
             raise PublishError("installation_scope_missing")
-    dir_fd = open_output_directory(output_dir)
+    forbidden = _isolation_guard(scheduled_dir) if scheduled_dir is not None else None
+    dir_fd = open_output_directory(output_dir, forbidden)
     try:
-        if scheduled_dir is not None:
-            pinned = os.fstat(dir_fd)
-            try:
-                scheduled = os.stat(scheduled_dir)
-            except FileNotFoundError:
-                scheduled = None
-            if scheduled is not None and (scheduled.st_dev, scheduled.st_ino) == (pinned.st_dev, pinned.st_ino):
-                raise PublishError("output_must_be_isolated")
         check_report_names(dir_fd, scope)
         append_history(dir_fd, history)
         replace_latest(dir_fd, latest)
@@ -266,6 +296,10 @@ def main(argv=None, stdin=None):
         payload = json.load(stdin if stdin is not None else sys.stdin)
         if (not isinstance(payload, dict) or not isinstance(payload.get("latest"), str)
                 or not isinstance(payload.get("history"), str) or "\n" in payload["history"]):
+            raise PublishError("invalid_payload")
+        # Both texts must be JSON objects, so no publication can store an unreadable report.
+        if not (isinstance(json.loads(payload["latest"]), dict)
+                and isinstance(json.loads(payload["history"]), dict)):
             raise PublishError("invalid_payload")
         publish(args.output_dir, payload["latest"], payload["history"],
                 args.installation_scope, args.scheduled_dir)

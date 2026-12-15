@@ -285,6 +285,43 @@ class ReportPublishTest(unittest.TestCase):
             publisher.publish(str(alias), "{}\n", "{}", scheduled_dir=str(self.out))
         self.assertEqual(self.names(), [])
 
+    def test_canary_cannot_enter_or_create_inside_the_scheduled_directory(self):
+        scheduled = self.root / "scheduled"
+        scheduled.mkdir(mode=0o700)
+        for target in (scheduled / "latest.json", scheduled / "HISTORY.JSONL", scheduled / "deep" / "x"):
+            with self.subTest(target=target.relative_to(self.root)):
+                with self.assertRaisesRegex(publisher.PublishError, "output_must_be_isolated"):
+                    publisher.publish(str(target), "{}\n", "{}", scheduled_dir=str(scheduled))
+                self.assertEqual(self.names(scheduled), [])
+
+    def test_canary_cannot_create_the_missing_scheduled_directory(self):
+        scheduled = self.root / "scheduled"
+        for target in (scheduled, self.root / "SCHEDULED" / "out"):
+            with self.subTest(target=target.name):
+                with self.assertRaisesRegex(publisher.PublishError, "output_must_be_isolated"):
+                    publisher.publish(str(target), "{}\n", "{}", scheduled_dir=str(scheduled))
+                self.assertFalse(scheduled.exists())
+                self.assertFalse((self.root / "SCHEDULED").exists())
+
+    def test_relative_symlink_with_parent_steps_is_followed(self):
+        reports = self.root / "reports"
+        sub = self.root / "sub"
+        sub.mkdir(mode=0o700)
+        (sub / "link").symlink_to("../reports")
+        self.out = sub / "link" / "out"
+        self.publish()
+        self.assertTrue((reports / "out" / "latest.json").exists())
+
+    def test_cli_requires_json_objects(self):
+        for payload in ({"latest": "x", "history": "{}"}, {"latest": "{}\n", "history": ""},
+                        {"latest": "[]", "history": "{}"}):
+            with self.subTest(payload=payload):
+                stderr = io.StringIO()
+                with mock.patch.object(publisher.sys, "stderr", stderr):
+                    code = publisher.main(["--output-dir", str(self.out)], io.StringIO(json.dumps(payload)))
+                self.assertEqual(code, 1)
+                self.assertFalse(self.out.exists())
+
     def test_cli_reports_one_error_code(self):
         self.out.mkdir()
         os.chmod(self.out, 0o777)
