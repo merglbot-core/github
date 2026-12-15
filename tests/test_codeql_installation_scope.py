@@ -246,7 +246,10 @@ else:
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads((self.output / "latest.json").read_text())["status"], "OK")
         os.chmod(self.output / "latest.json", 0o640)
-        result = self.run_scanner(fixture_mode="real_conflict")
+        # A reader holding the old report keeps reading it; the path shows the new one.
+        with (self.output / "latest.json").open() as reader:
+            result = self.run_scanner(fixture_mode="real_conflict")
+            self.assertEqual(json.loads(reader.read())["status"], "OK")
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(json.loads((self.output / "latest.json").read_text())["status"], "CONFLICT")
         # The replacement keeps the mode the report had.
@@ -267,7 +270,7 @@ const real = fs.FAILING;
 fs.FAILING = function(...args) {
   const target = typeof args[0] === 'number' ? '' : String(args[1] ?? args[0]);
   if (FAILING_IS_RENAME ? target.endsWith('latest.json') : typeof args[0] === 'number') {
-    const error = new Error('injected');
+    const error = new Error('injected-FAILING');
     error.code = 'EIO';
     throw error;
   }
@@ -277,8 +280,35 @@ require('node:module').syncBuiltinESMExports();
 """.replace("FAILING_IS_RENAME", "true" if failing == "renameSync" else "false").replace("FAILING", failing))
                 result = self.run_scanner(preload=preload)
                 self.assertNotEqual(result.returncode, 0)
+                self.assertIn("injected-" + failing, result.stderr)
                 self.assertEqual((self.output / "latest.json").read_text(), previous)
                 self.assertEqual([p.name for p in self.output.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_read_only_report_is_not_replaced(self):
+        self.output.mkdir()
+        previous = '{"status": "PREVIOUS"}\n'
+        (self.output / "latest.json").write_text(previous)
+        os.chmod(self.output / "latest.json", 0o444)
+        result = self.run_scanner()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.output / "latest.json").read_text(), previous)
+        self.assertEqual([p.name for p in self.output.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_report_whose_group_cannot_be_kept_is_not_replaced(self):
+        preload = self.root / "chown-fails.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+fs.fchownSync = () => { const e = new Error('injected-chown'); e.code = 'EPERM'; throw e; };
+require('node:module').syncBuiltinESMExports();
+""")
+        self.output.mkdir()
+        previous = '{"status": "PREVIOUS"}\n'
+        (self.output / "latest.json").write_text(previous)
+        result = self.run_scanner(preload=preload)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("injected-chown", result.stderr)
+        self.assertEqual((self.output / "latest.json").read_text(), previous)
+        self.assertEqual([p.name for p in self.output.iterdir() if p.name.endswith(".tmp")], [])
 
     def test_existing_temporary_name_is_never_removed(self):
         preload = self.root / "foreign-temp.cjs"
