@@ -13,7 +13,10 @@
 // orgs through `user/orgs`; an opt-in App canary uses an exact approved scope.
 //
 // Output: ~/.merglbot/codeql-conflict/latest.json (+ history jsonl). Exit codes:
-//   0 = swept, no conflict     2 = conflict(s) found     1 = scan or output delivery incomplete
+//   0 = swept, no conflict     2 = conflict(s) found     1 = scan, report publication or output delivery incomplete
+// Publication appends one durable history line first, then atomically replaces latest.json
+// (temporary file, fsync, rename, directory fsync). An interrupted run therefore leaves the
+// previous latest.json intact and at most one incomplete final history line, which readers skip.
 // A partial sweep is reported as status=DEGRADED with the unswept repos named; it is
 // NOT a clean zero. The autonomy digest renders this file and flags staleness.
 //
@@ -21,8 +24,9 @@
 // Installation canary: --installation-scope <approved.json> --output-dir <isolated-dir>
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, appendFileSync, readFileSync,
-  mkdtempSync, chmodSync, rmSync, existsSync, lstatSync, realpathSync, fstatSync, writeSync } from 'node:fs';
+import { mkdirSync, readFileSync, mkdtempSync, chmodSync, rmSync, existsSync, lstatSync,
+  realpathSync, fstatSync, writeSync, openSync, closeSync, fsyncSync, renameSync, unlinkSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve, dirname, basename } from 'node:path';
 
@@ -461,12 +465,66 @@ function collect() {
     : report.conflicts.length ? 2 : 0;
 }
 
+function writeAll(fd, text) {
+  const bytes = Buffer.from(text);
+  for (let offset = 0; offset < bytes.length;) {
+    const remaining = bytes.length - offset;
+    const written = writeSync(fd, bytes, offset, remaining, null);
+    if (written <= 0 || written > remaining) throw new Error('short_write');
+    offset += written;
+  }
+}
+
+function fsyncDirectory(path) {
+  const fd = openSync(path, 'r');
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+
+function appendDurable(path, text) {
+  const fd = openSync(path, 'a', 0o600);
+  try {
+    writeAll(fd, text);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// The temporary name is unique and created exclusively, so it can never be an existing
+// file (for example the installation scope); only that file is removed on failure.
+function replaceAtomically(path, text) {
+  const temporary = join(dirname(path), `.${basename(path)}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
+  const fd = openSync(temporary, 'wx', 0o600);
+  let pending = true;
+  try {
+    try {
+      writeAll(fd, text);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temporary, path);
+    pending = false;
+  } finally {
+    if (pending) {
+      try { unlinkSync(temporary); } catch { /* the original error is reported */ }
+    }
+  }
+  fsyncDirectory(dirname(path));
+}
+
 function publishReport() {
   report.finished_at = new Date().toISOString();
-  validateOutputIsolation();
-  mkdirSync(OUT_DIR, { recursive: true });
-  writeFileSync(LATEST, JSON.stringify(report, null, 2) + '\n');
-  appendFileSync(HISTORY, JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
+  try {
+    validateOutputIsolation();
+    mkdirSync(OUT_DIR, { recursive: true });
+    appendDurable(HISTORY, JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
+    replaceAtomically(LATEST, JSON.stringify(report, null, 2) + '\n');
+  } catch {
+    // The verdict still reaches stdout; the run is incomplete because no durable report exists.
+    report.errors.push('report publication failed');
+    process.exitCode = 1;
+  }
   return wantJson ? JSON.stringify(report) + '\n'
     : `codeql-conflict-scan ${report.status}: swept ${report.repos_swept}/${report.repos_active} active repos in ${Object.keys(report.orgs).length} orgs; default-setup=${report.default_setup_configured} advanced=${report.advanced_workflow} conflicts=${report.conflicts.length} unswept=${report.unswept.length} unreadable=${report.unreadable.length}\n`;
 }

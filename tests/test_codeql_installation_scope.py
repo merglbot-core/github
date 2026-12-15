@@ -334,6 +334,84 @@ require('node:module').syncBuiltinESMExports();
             return []
         return [json.loads(line) for line in self.calls.read_text().splitlines()]
 
+    def _fs_failure_preload(self, name, body):
+        preload = self.root / f"{name}.cjs"
+        preload.write_text("const fs = require('node:fs');\n" + body
+                           + "\nrequire('node:module').syncBuiltinESMExports();\n")
+        return preload
+
+    def test_publication_leaves_only_the_report_files(self):
+        for _ in range(2):
+            result = self.run_scanner()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["history.jsonl", "latest.json"])
+        self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 2)
+        self.assertEqual(json.loads(result.stdout), json.loads((self.output / "latest.json").read_text()))
+
+    def test_failed_replace_keeps_previous_report_and_scope_file(self):
+        self.assertEqual(self.run_scanner().returncode, 0)
+        previous = (self.output / "latest.json").read_bytes()
+        # An approved scope stored beside the reports must never be touched by publication.
+        inside = self.output / ".latest.json.pending"
+        inside.write_bytes(self.scope.read_bytes())
+        self.scope = inside
+        preload = self._fs_failure_preload("rename-failure", """
+const rename = fs.renameSync;
+fs.renameSync = function(from, to) {
+  if (String(to).endsWith('latest.json')) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+  return rename.apply(this, arguments);
+};""")
+        result = self.run_scanner(preload=preload)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
+        self.assertEqual((self.output / "latest.json").read_bytes(), previous)
+        self.assertTrue(inside.exists())
+        self.assertEqual(sorted(p.name for p in self.output.iterdir()),
+                         [".latest.json.pending", "history.jsonl", "latest.json"])
+        self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 2)
+
+    def test_failed_temporary_write_is_removed(self):
+        self.assertEqual(self.run_scanner().returncode, 0)
+        previous = (self.output / "latest.json").read_bytes()
+        preload = self._fs_failure_preload("temporary-write-failure", """
+const open = fs.openSync;
+const write = fs.writeSync;
+const temporary = new Set();
+fs.openSync = function(path, flags) {
+  const fd = open.apply(this, arguments);
+  if (flags === 'wx' && String(path).endsWith('.tmp')) temporary.add(fd);
+  return fd;
+};
+fs.writeSync = function(fd) {
+  if (temporary.has(fd)) return 0;
+  return write.apply(this, arguments);
+};""")
+        result = self.run_scanner(preload=preload)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
+        self.assertEqual((self.output / "latest.json").read_bytes(), previous)
+        self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["history.jsonl", "latest.json"])
+
+    def test_failed_history_append_does_not_replace_latest(self):
+        self.assertEqual(self.run_scanner().returncode, 0)
+        previous = (self.output / "latest.json").read_bytes()
+        history = (self.output / "history.jsonl").read_bytes()
+        preload = self._fs_failure_preload("history-failure", """
+const open = fs.openSync;
+fs.openSync = function(path, flags) {
+  if (flags === 'a' && String(path).endsWith('history.jsonl')) {
+    throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+  }
+  return open.apply(this, arguments);
+};""")
+        result = self.run_scanner(fixture_mode="real_conflict", preload=preload)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["status"], "CONFLICT")
+        self.assertIn("report publication failed", report["errors"])
+        self.assertEqual((self.output / "latest.json").read_bytes(), previous)
+        self.assertEqual((self.output / "history.jsonl").read_bytes(), history)
+
     def test_exact_installation_scope_scans_without_user_or_org_discovery(self):
         result = self.run_scanner()
         self.assertEqual(result.returncode, 0, result.stderr)
