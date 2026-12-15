@@ -484,7 +484,8 @@ function replaceLatest(text) {
   if (previous?.isSymbolicLink()) throw new Error('output_file_symlink_denied');
   if (previous && !previous.isFile()) throw new Error('output_file_not_regular');
   if (previous) {
-    // Write access as for the former direct write; never blocks and never opens a FIFO swapped in.
+    // Write access as for the former direct write. The open never blocks; a FIFO swapped in after
+    // the lstat is refused by the fstat before anything is written.
     const check = openSync(LATEST, constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       if (!fstatSync(check).isFile()) throw new Error('output_file_not_regular');
@@ -495,11 +496,23 @@ function replaceLatest(text) {
   const work = join(OUT_DIR, `.latest.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
   mkdirSync(work, 0o700);
   const temp = join(work, 'latest.json');
+  let created = false;
   let renamed = false;
   try {
     chmodSync(work, 0o700);
-    if (process.platform === 'darwin') execFileSync('/bin/chmod', ['-N', work], { stdio: 'ignore' });
+    // Remove inherited access control entries before the file exists: macOS ACLs, or on Linux
+    // the access and default POSIX ACLs where setfacl is installed (without it, none can be set).
+    if (process.platform === 'darwin') {
+      execFileSync('/bin/chmod', ['-N', work], { stdio: 'ignore' });
+    } else {
+      try {
+        execFileSync('setfacl', ['-b', '-k', work], { stdio: 'ignore' });
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+    }
     const fd = openSync(temp, 'wx', 0o600);
+    created = true;
     try {
       fchmodSync(fd, 0o600);
       writeFileSync(fd, text);
@@ -512,7 +525,7 @@ function replaceLatest(text) {
   } finally {
     // Only the working directory this run created, and the file in it, are removed.
     try {
-      if (!renamed) rmSync(temp, { force: true });
+      if (created && !renamed) rmSync(temp, { force: true });
       rmdirSync(work);
     } catch {
       process.stderr.write(`codeql-conflict-scan: temporary report not removed: ${work}\n`);

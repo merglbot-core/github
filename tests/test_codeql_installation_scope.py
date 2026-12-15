@@ -337,6 +337,26 @@ require('node:module').syncBuiltinESMExports();
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(stat.S_ISFIFO((self.output / "latest.json").lstat().st_mode))
 
+    def test_file_this_run_did_not_create_is_never_removed(self):
+        preload = self.root / "foreign-file.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const open = fs.openSync;
+fs.openSync = function(path, flags, ...rest) {
+  if (String(path).includes('.tmp/') && flags === 'wx') {
+    // Another writer created the file in the working directory first.
+    fs.writeFileSync(path, 'foreign');
+  }
+  return open.call(this, path, flags, ...rest);
+};
+require('node:module').syncBuiltinESMExports();
+""")
+        result = self.run_scanner(preload=preload)
+        self.assertNotEqual(result.returncode, 0)
+        work = [p for p in self.output.iterdir() if p.name.endswith(".tmp")]
+        self.assertEqual(len(work), 1)
+        self.assertEqual((work[0] / "latest.json").read_text(), "foreign")
+
     def test_scheduled_symlinked_report_is_not_replaced(self):
         target = self.root / "elsewhere.json"
         target.write_text('{"status": "PREVIOUS"}\n')
