@@ -106,8 +106,6 @@ function validateOutputIsolation() {
   }
 }
 validateOutputIsolation();
-const LATEST = join(OUT_DIR, 'latest.json');
-const HISTORY = join(OUT_DIR, 'history.jsonl');
 const isolatedGhConfig = scopeFile ? mkdtempSync(join(tmpdir(), 'merglbot-codeql-gh-')) : null;
 if (isolatedGhConfig) {
   chmodSync(isolatedGhConfig, 0o700);
@@ -500,7 +498,30 @@ function ensureOutputDirectory() {
   }
 }
 
-const LOCK = join(OUT_DIR, '.publish.lock');
+// The output directory is pinned once to its canonical path and inode. Every publication
+// path is derived from that canonical path, and the pin is checked again after waiting for the
+// lock and before each write, so redirecting the output path (for example to the scheduled
+// directory) during publication fails instead of writing elsewhere.
+let pinned = null;
+function pinOutputDirectory() {
+  const real = realpathSync(OUT_DIR);
+  const entry = statSync(real);
+  if (!entry.isDirectory()) throw new Error('output_not_directory');
+  pinned = { real, dev: entry.dev, ino: entry.ino };
+  assertPinned();
+}
+function assertPinned() {
+  const entry = lstatSync(pinned.real);
+  if (!entry.isDirectory() || entry.dev !== pinned.dev || entry.ino !== pinned.ino
+      || realpathSync(pinned.real) !== pinned.real) {
+    throw new Error('output_directory_changed');
+  }
+  if (isolatedOutput && existsSync(SCHEDULED_DIR)) {
+    const scheduled = statSync(SCHEDULED_DIR);
+    if (scheduled.dev === pinned.dev && scheduled.ino === pinned.ino) throw new Error('output_must_be_isolated');
+  }
+}
+const pinnedPath = name => join(pinned.real, name);
 const LOCK_OWNER = /^([1-9][0-9]*)\n$/;
 function pause(milliseconds) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
@@ -512,7 +533,7 @@ function acquirePublishLock() {
   const deadline = Date.now() + 5000;
   for (;;) {
     try {
-      const fd = openSync(LOCK, 'wx', 0o600);
+      const fd = openSync(pinnedPath('.publish.lock'), 'wx', 0o600);
       try { writeAll(fd, `${process.pid}\n`); } finally { closeSync(fd); }
       return;
     } catch (error) {
@@ -520,13 +541,13 @@ function acquirePublishLock() {
     }
     let owner = null;
     try {
-      if (lstatSync(LOCK).isFile()) owner = LOCK_OWNER.exec(readFileSync(LOCK, 'utf8'));
+      if (lstatSync(pinnedPath('.publish.lock')).isFile()) owner = LOCK_OWNER.exec(readFileSync(pinnedPath('.publish.lock'), 'utf8'));
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
       continue;
     }
     if (owner && !processAlive(Number(owner[1]))) {
-      try { unlinkSync(LOCK); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      try { unlinkSync(pinnedPath('.publish.lock')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
       continue;
     }
     if (Date.now() > deadline) throw new Error('publish_lock_busy');
@@ -536,7 +557,7 @@ function acquirePublishLock() {
 
 function releasePublishLock() {
   try {
-    if (readFileSync(LOCK, 'utf8') === `${process.pid}\n`) unlinkSync(LOCK);
+    if (readFileSync(pinnedPath('.publish.lock'), 'utf8') === `${process.pid}\n`) unlinkSync(pinnedPath('.publish.lock'));
   } catch { /* nothing left to release */ }
 }
 
@@ -546,13 +567,14 @@ function releasePublishLock() {
 // publication rather than a continued write that a concurrent appender could interleave.
 function appendHistory(text) {
   const flags = fsConstants.O_RDWR | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW;
-  const fd = openSync(HISTORY, flags, 0o600);
+  assertPinned();
+  const fd = openSync(pinnedPath('history.jsonl'), flags, 0o600);
   try {
     const history = fstatSync(fd);
     // A second name for the history (for example the scheduled history) is never written.
     if (history.nlink !== 1) throw new Error('history_has_other_links');
     try {
-      const latest = lstatSync(LATEST);
+      const latest = lstatSync(pinnedPath('latest.json'));
       if (latest.dev === history.dev && latest.ino === history.ino) throw new Error('history_aliases_latest');
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
@@ -570,7 +592,7 @@ function appendHistory(text) {
   } finally {
     closeSync(fd);
   }
-  fsyncDirectory(OUT_DIR);
+  fsyncDirectory(pinned.real);
 }
 
 const TEMPORARY = /^\.latest\.json\.([1-9][0-9]*)\.[0-9a-f]{16}\.tmp$/;
@@ -587,10 +609,10 @@ function processAlive(pid) {
 // temporary name whose writer process no longer exists; never the installation scope.
 function removeOrphanedTemporaries() {
   const scope = scopeFile ? statSync(scopeFile) : null;
-  for (const name of readdirSync(OUT_DIR)) {
+  for (const name of readdirSync(pinned.real)) {
     const match = TEMPORARY.exec(name);
     if (!match || Number(match[1]) === process.pid || processAlive(Number(match[1]))) continue;
-    const path = join(OUT_DIR, name);
+    const path = pinnedPath(name);
     try {
       const entry = lstatSync(path);
       if (!entry.isFile() || (scope && entry.dev === scope.dev && entry.ino === scope.ino)) continue;
@@ -615,6 +637,7 @@ function replaceAtomically(path, text) {
     } finally {
       closeSync(fd);
     }
+    assertPinned();
     renameSync(temporary, path);
     pending = false;
   } finally {
@@ -630,11 +653,15 @@ function publishReport() {
   try {
     validateOutputIsolation();
     ensureOutputDirectory();
+    pinOutputDirectory();
     acquirePublishLock();
     try {
+      // The lock wait is the longest window; the directory and its files are checked again.
+      assertPinned();
+      validateOutputIsolation();
       removeOrphanedTemporaries();
       appendHistory(JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
-      replaceAtomically(LATEST, JSON.stringify(report, null, 2) + '\n');
+      replaceAtomically(pinnedPath('latest.json'), JSON.stringify(report, null, 2) + '\n');
     } finally {
       releasePublishLock();
     }

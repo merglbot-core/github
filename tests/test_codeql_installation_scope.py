@@ -520,6 +520,32 @@ fs.writeSync = function(fd, bytes, offset, length, position) {
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(lock.read_text(), "not a lock\n")
 
+    def test_output_redirected_while_waiting_for_the_lock_is_not_written(self):
+        scheduled = self.root / ".merglbot" / "codeql-conflict"
+        scheduled.mkdir(parents=True)
+        (scheduled / "latest.json").write_text("sentinel")
+        (scheduled / "history.jsonl").write_text("sentinel\n")
+        self.output.mkdir()
+        moved = self.root / "moved-output"
+        preload = self._fs_failure_preload("redirect-during-lock", """
+const open = fs.openSync;
+let redirected = false;
+fs.openSync = function(path, flags) {
+  if (!redirected && flags === 'wx' && String(path).endsWith('.publish.lock')) {
+    redirected = true;
+    fs.renameSync(OUTPUT, MOVED);
+    fs.symlinkSync(SCHEDULED, OUTPUT);
+  }
+  return open.apply(this, arguments);
+};""".replace("OUTPUT", json.dumps(str(self.output))).replace("MOVED", json.dumps(str(moved)))
+       .replace("SCHEDULED", json.dumps(str(scheduled))))
+        result = self.run_scanner(preload=preload)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
+        self.assertEqual((scheduled / "latest.json").read_text(), "sentinel")
+        self.assertEqual((scheduled / "history.jsonl").read_text(), "sentinel\n")
+        self.assertEqual(sorted(p.name for p in scheduled.iterdir()), ["history.jsonl", "latest.json"])
+
     def test_orphaned_temporary_of_a_dead_writer_is_removed(self):
         self.output.mkdir()
         dead = self.output / ".latest.json.999999.0123456789abcdef.tmp"
