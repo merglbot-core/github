@@ -57,27 +57,23 @@ def _fsync(fd):
     os.fsync(fd)
 
 
-def _make_directories(path):
-    """`mkdir -p` that also syncs the parent of each directory it creates."""
-    missing = []
-    head = path
-    while not os.path.lexists(head):
-        missing.append(head)
-        parent = os.path.dirname(head)
-        if parent == head:
-            break
-        head = parent
-    for directory in reversed(missing):
+def _sync_ancestors(path):
+    """Sync every directory from the output's parent up to "/".
+
+    Done on every run, so the names of directories created by an earlier interrupted run are
+    made durable before this run reports success.
+    """
+    directory = os.path.dirname(os.path.realpath(path))
+    while True:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            os.mkdir(directory, 0o700)
-        except FileExistsError:
-            # Another run created it first; the kernel open below checks what is there.
-            pass
-        parent = os.open(os.path.dirname(directory), os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            _fsync(parent)
+            _fsync(fd)
         finally:
-            os.close(parent)
+            os.close(fd)
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            return
+        directory = parent
 
 
 def open_output_directory(path):
@@ -89,7 +85,8 @@ def open_output_directory(path):
     path cannot move any write.
     """
     path = os.path.abspath(path)
-    _make_directories(path)
+    os.makedirs(path, 0o700, exist_ok=True)
+    _sync_ancestors(path)
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         _check_output(os.fstat(fd))
@@ -240,12 +237,15 @@ def replace_latest(dir_fd, text):
 def publish(output_dir, latest, history, scope_file=None):
     scope = None
     if scope_file:
-        # An unavailable scope already makes the scan an ERROR run. Publication is refused before
-        # anything is created, so no path that the scope may later occupy is ever written.
         try:
             scope = os.stat(scope_file)
         except FileNotFoundError:
-            raise PublishError("installation_scope_missing")
+            # The scan is an ERROR run, which is published as on main, unless the missing scope
+            # path is the output, lies inside it or above it, so publication could create it.
+            missing = os.path.realpath(scope_file)
+            output = os.path.realpath(output_dir)
+            if missing == output or missing.startswith(output + "/") or output.startswith(missing + "/"):
+                raise PublishError("output_aliases_installation_scope")
     dir_fd = open_output_directory(output_dir)
     try:
         check_report_names(dir_fd, scope)

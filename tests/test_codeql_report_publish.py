@@ -213,12 +213,20 @@ class ReportPublishTest(unittest.TestCase):
             self.publish(scope_file=str(scope))
         self.assertEqual(scope.read_text(), '{"version":1}')
 
-    def test_missing_scope_refuses_publication_before_anything_is_created(self):
-        for scope in (self.root / "approved.json", self.out / "latest.json"):
-            with self.subTest(scope=scope.name):
-                with self.assertRaisesRegex(publisher.PublishError, "installation_scope_missing"):
+    def test_missing_scope_outside_the_output_still_publishes(self):
+        self.publish(scope_file=str(self.root / "approved.json"))
+        self.assertEqual(self.names(), ["history.jsonl", "latest.json"])
+
+    def test_missing_scope_that_publication_could_create_is_refused(self):
+        for scope in (self.out, self.out / "latest.json", self.out / "history.jsonl", self.out / "x" / "y"):
+            with self.subTest(scope=str(scope.relative_to(self.root))):
+                with self.assertRaisesRegex(publisher.PublishError, "output_aliases_installation_scope"):
                     self.publish(scope_file=str(scope))
                 self.assertFalse(self.out.exists())
+        self.out = self.root / "a" / "b"
+        with self.assertRaisesRegex(publisher.PublishError, "output_aliases_installation_scope"):
+            self.publish(scope_file=str(self.root / "a"))
+        self.assertFalse((self.root / "a").exists())
 
     def test_output_writable_by_others_is_refused(self):
         self.out.mkdir()
@@ -336,13 +344,17 @@ class ReportPublishTest(unittest.TestCase):
                     self.publish()
                 self.assertEqual(self.names(), [name])
 
-    def test_created_directories_are_synced_in_their_parents(self):
-        synced = []
+    def test_ancestors_are_synced_also_after_an_interrupted_run(self):
         self.out = self.root / "a" / "b"
+        with mock.patch.object(publisher, "_sync_ancestors", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                self.publish()
+        self.assertTrue(self.out.is_dir())
+        synced = []
         with mock.patch.object(publisher, "_fsync", side_effect=lambda fd: synced.append(os.fstat(fd).st_ino)):
             self.publish()
-        self.assertIn(self.root.stat().st_ino, synced)
-        self.assertIn((self.root / "a").stat().st_ino, synced)
+        for directory in (self.root, self.root / "a"):
+            self.assertIn(directory.stat().st_ino, synced)
 
     def test_relative_output_is_resolved_from_the_working_directory(self):
         cwd = os.getcwd()
