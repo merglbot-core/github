@@ -5,12 +5,12 @@ object {"latest": <report text>, "history": <one history record without newline>
 
 Every report write, create, rename and unlink, and the walk to the output directory, is relative
 to a directory descriptor (dir_fd), so a redirect of the output path during publication cannot
-move any of them into another directory. Only the identity checks of the installation scope and
-of the scheduled directory stat a path.
+move any of them into another directory. Only the identity check of the installation scope
+stats a path.
 
 Threat model: one writer per output directory (the launchd job runs one instance; the
-installation canary uses a separate isolated directory); concurrent
-history updates are still serialized by a kernel lock. The output directory is owned by this
+installation canary uses a separate output, whose isolation from the scheduled directory the
+scanner checks as on main); concurrent publications are still serialized by a kernel lock. The output directory is owned by this
 user and not writable by others. Every ancestor, and the directory holding any symlink on the
 path, is owned by this user or root and writable by others only when sticky.
 
@@ -61,19 +61,13 @@ def _fsync(fd):
     os.fsync(fd)
 
 
-def _identity(st):
-    return (st.st_dev, st.st_ino)
-
-
-def open_output_directory(path, create=True, scheduled=None):
+def open_output_directory(path):
     """Walk the absolute path component by component and return a descriptor of the output.
 
     The walk keeps a stack of checked directory descriptors, so ".." in a symlink target steps
     back to an already checked directory. Missing components are created 0700 under their
     checked parent. A symlink component is followed only when it is owned by this user or root
-    and lies in a checked directory. With `create=False` (the isolated canary) nothing is
-    created, so no alias can create a directory anywhere. `scheduled` is the identity of the
-    existing scheduled directory; the walk refuses to enter it.
+    and lies in a checked directory.
     """
     if not os.path.isabs(path):
         raise PublishError("output_path_not_absolute")
@@ -94,8 +88,6 @@ def open_output_directory(path, create=True, scheduled=None):
             try:
                 child = os.open(name, DIR_FLAGS, dir_fd=fd)
             except FileNotFoundError:
-                if not create:
-                    raise PublishError("output_directory_missing")
                 try:
                     os.mkdir(name, 0o700, dir_fd=fd)
                     _fsync(fd)
@@ -120,8 +112,6 @@ def open_output_directory(path, create=True, scheduled=None):
                 continue
             stack.append(child)
             st = os.fstat(child)
-            if scheduled is not None and _identity(st) == scheduled:
-                raise PublishError("output_must_be_isolated")
             if pending:
                 _check_ancestor(st)
             else:
@@ -130,8 +120,6 @@ def open_output_directory(path, create=True, scheduled=None):
         try:
             # A final symlink may end on a directory checked only as an ancestor (for example "/").
             _check_output(os.fstat(fd))
-            if scheduled is not None and _identity(os.fstat(fd)) == scheduled:
-                raise PublishError("output_must_be_isolated")
         except BaseException:
             os.close(fd)
             raise
@@ -276,7 +264,7 @@ def replace_latest(dir_fd, text):
     _fsync(dir_fd)
 
 
-def publish(output_dir, latest, history, scope_file=None, scheduled_dir=None):
+def publish(output_dir, latest, history, scope_file=None):
     scope = None
     if scope_file:
         # An unavailable scope already makes the scan an ERROR run. Publication is refused before
@@ -285,12 +273,9 @@ def publish(output_dir, latest, history, scope_file=None, scheduled_dir=None):
             scope = os.stat(scope_file)
         except FileNotFoundError:
             raise PublishError("installation_scope_missing")
-    isolated = scheduled_dir is not None
-    dir_fd = open_isolated_output(output_dir, scheduled_dir) if isolated else open_output_directory(output_dir)
+    dir_fd = open_output_directory(output_dir)
     try:
         check_report_names(dir_fd, scope)
-        if latest is None:
-            return
         history_fd = open_history(dir_fd)
         try:
             append_history(dir_fd, history_fd, history)
@@ -301,30 +286,12 @@ def publish(output_dir, latest, history, scope_file=None, scheduled_dir=None):
         os.close(dir_fd)
 
 
-def open_isolated_output(output_dir, scheduled_dir):
-    """Open an existing canary output that is not the scheduled directory or inside it.
-
-    Nothing is created. When the scheduled directory does not exist, no existing directory
-    can be it or lie inside it; when it exists, the walk refuses to enter it by identity.
-    """
-    try:
-        scheduled = _identity(os.stat(scheduled_dir))
-    except FileNotFoundError:
-        scheduled = None
-    return open_output_directory(output_dir, create=False, scheduled=scheduled)
-
-
 def main(argv=None, stdin=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--installation-scope")
-    parser.add_argument("--scheduled-dir", help="refuse publishing into this directory (isolated mode)")
-    parser.add_argument("--check", action="store_true", help="only validate the output, read no stdin")
     args = parser.parse_args(argv)
     try:
-        if args.check:
-            publish(args.output_dir, None, None, args.installation_scope, args.scheduled_dir)
-            return 0
         payload = json.load(stdin if stdin is not None else sys.stdin)
         if (not isinstance(payload, dict) or not isinstance(payload.get("latest"), str)
                 or not isinstance(payload.get("history"), str) or "\n" in payload["history"]):
@@ -333,8 +300,7 @@ def main(argv=None, stdin=None):
         if not (isinstance(json.loads(payload["latest"]), dict)
                 and isinstance(json.loads(payload["history"]), dict)):
             raise PublishError("invalid_payload")
-        publish(args.output_dir, payload["latest"], payload["history"],
-                args.installation_scope, args.scheduled_dir)
+        publish(args.output_dir, payload["latest"], payload["history"], args.installation_scope)
     except (PublishError, OSError, ValueError) as error:
         code = str(error) if isinstance(error, PublishError) else type(error).__name__
         print(code, file=sys.stderr)

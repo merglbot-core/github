@@ -201,9 +201,6 @@ else:
     def run_scanner(self, *, token=True, fixture_mode=None, org="merglbot-core", large_report=False,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, quiet=True, json_report=True, preload=None,
                     installation=True):
-        # The canary publishes only into an output directory that already exists.
-        if not self.output.is_symlink():
-            self.output.mkdir(mode=0o700, exist_ok=True)
         scope = json.loads(self.scope.read_text())
         scope["organization"] = org
         if fixture_mode in ("partial", "partial_conflict", "malformed_second"):
@@ -356,32 +353,17 @@ require('node:module').syncBuiltinESMExports();
         self.assertIn("report publication failed", report["errors"])
         self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["history.jsonl"])
 
-    def test_unsafe_output_is_refused_before_any_github_request(self):
-        scheduled = self.root / ".merglbot" / "codeql-conflict"
-        for name, prepare in (("writable", lambda: os.chmod(self.output, 0o777)),
-                              ("inside_scheduled", None)):
-            with self.subTest(case=name):
-                if name == "writable":
-                    self.output.mkdir(mode=0o700, exist_ok=True)
-                    prepare()
-                else:
-                    os.chmod(self.output, 0o700)
-                    self.output.rmdir()
-                    (scheduled / "nested").mkdir(mode=0o700, parents=True)
-                    self.output.symlink_to(scheduled / "nested")
-                if self.calls.exists():
-                    self.calls.unlink()
-                result = self.run_scanner()
-                self.assertNotEqual(result.returncode, 0)
-                self.assertFalse(self.calls.exists() and self.calls.read_text().strip(), "gh was called")
-
     def test_publisher_never_receives_the_token(self):
         import shutil
         real = shutil.which("python3")
-        recorded = self.root / "publisher-env.json"
+        recorded = self.root / "publisher-env.jsonl"
         wrapper = self.bin / "python3"
+        # Each publisher invocation appends one line; other Python calls are not recorded.
         wrapper.write_text(f"""#!/bin/sh
-"{real}" -I -c 'import json, os, sys; json.dump([n for n in ("GH_TOKEN", "GITHUB_TOKEN") if n in os.environ], open(sys.argv[1], "w"))' "{recorded}"
+case "$2" in
+  *codeql_report_publish.py)
+    "{real}" -I -c 'import json, os, sys; open(sys.argv[1], "a").write(json.dumps([n for n in ("GH_TOKEN", "GITHUB_TOKEN") if n in os.environ]) + "\\n")' "{recorded}" ;;
+esac
 exec "{real}" "$@"
 """)
         wrapper.chmod(0o755)
@@ -391,7 +373,8 @@ exec "{real}" "$@"
             wrapper.unlink()
         self.assertEqual(result.returncode, 0, result.stderr)
         # Only the names of token variables present are recorded, never any value.
-        self.assertEqual(json.loads(recorded.read_text()), [])
+        calls = [json.loads(line) for line in recorded.read_text().splitlines()]
+        self.assertEqual(calls, [[]])
 
     def test_scope_path_starting_with_a_dash_reaches_the_publisher(self):
         import shutil

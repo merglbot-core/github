@@ -277,44 +277,6 @@ class ReportPublishTest(unittest.TestCase):
         self.assertEqual({p.name: p.read_bytes() for p in scheduled.iterdir()}, before)
         self.assertEqual((moved / "latest.json").read_text(), "new\n")
 
-    def test_isolated_output_cannot_be_the_scheduled_directory(self):
-        self.out.mkdir(mode=0o700)
-        alias = self.root / "alias"
-        alias.symlink_to(self.out)
-        with self.assertRaisesRegex(publisher.PublishError, "output_must_be_isolated"):
-            publisher.publish(str(alias), "{}\n", "{}", scheduled_dir=str(self.out))
-        self.assertEqual(self.names(), [])
-
-    def test_canary_cannot_enter_or_create_inside_the_scheduled_directory(self):
-        scheduled = self.root / "scheduled"
-        scheduled.mkdir(mode=0o700)
-        for target in (scheduled / "latest.json", scheduled / "HISTORY.JSONL", scheduled / "deep" / "x"):
-            with self.subTest(target=target.relative_to(self.root)):
-                with self.assertRaisesRegex(publisher.PublishError, "output_must_be_isolated"):
-                    publisher.publish(str(target), "{}\n", "{}", scheduled_dir=str(scheduled))
-                self.assertEqual(self.names(scheduled), [])
-
-    def test_canary_creates_nothing_and_cannot_reach_a_missing_scheduled_directory(self):
-        home = self.root / "home"
-        home.mkdir(mode=0o700)
-        scheduled = home / "scheduled"
-        alias = self.root / "alias"
-        alias.symlink_to(scheduled)
-        for target in (scheduled, scheduled / "out", alias, alias / "nested", self.root / "fresh"):
-            with self.subTest(target=str(target.relative_to(self.root))):
-                with self.assertRaisesRegex(publisher.PublishError, "output_directory_missing"):
-                    publisher.publish(str(target), "{}\n", "{}", scheduled_dir=str(scheduled))
-                self.assertEqual(self.names(home), [])
-                self.assertFalse((self.root / "fresh").exists())
-
-    def test_check_mode_validates_without_publishing(self):
-        self.out.mkdir(mode=0o700)
-        scheduled = self.root / "scheduled"
-        code = publisher.main(["--check", "--output-dir", str(self.out), "--scheduled-dir", str(scheduled)],
-                              io.StringIO("not json"))
-        self.assertEqual(code, 0)
-        self.assertEqual(self.names(), [])
-
     def test_concurrent_tail_repair_waits_for_the_history_lock(self):
         import fcntl
         self.out.mkdir(mode=0o700)

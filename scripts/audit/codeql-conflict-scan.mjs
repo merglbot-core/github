@@ -26,9 +26,9 @@
 
 import { execFileSync } from 'node:child_process';
 import { readFileSync,
-  mkdtempSync, chmodSync, rmSync, fstatSync, writeSync } from 'node:fs';
+  mkdtempSync, chmodSync, rmSync, existsSync, lstatSync, realpathSync, fstatSync, writeSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // A reader may stop consuming either stream. The collector still records its own verdict.
@@ -74,24 +74,28 @@ if (Boolean(scopeFile) !== Boolean(isolatedOutput) || scopeFile && onlyOrgs.leng
 }
 const SCHEDULED_DIR = join(homedir(), '.merglbot', 'codeql-conflict');
 const OUT_DIR = isolatedOutput ? resolve(isolatedOutput) : SCHEDULED_DIR;
-function publisherArgs() {
-  // Values are passed as `--name=value`, so a path that starts with `-` stays a value.
-  const args = ['-I', fileURLToPath(new URL('./codeql_report_publish.py', import.meta.url)), `--output-dir=${OUT_DIR}`];
-  // The scanner and the publisher share the working directory, so the scope path is passed as given.
-  if (isolatedOutput) args.push(`--installation-scope=${scopeFile}`, `--scheduled-dir=${SCHEDULED_DIR}`);
-  return args;
+function canonicalDestination(path) {
+  const missing = [];
+  let cursor = path;
+  while (!existsSync(cursor)) {
+    missing.unshift(basename(cursor));
+    const parent = dirname(cursor);
+    if (parent === cursor) throw new Error('invalid_output_path');
+    cursor = parent;
+  }
+  return resolve(realpathSync(cursor), ...missing);
 }
 function validateOutputIsolation() {
   if (!isolatedOutput) return;
-  // The publisher's own walk decides before any GitHub request: the canary output must already
-  // exist, must not be or lie in the scheduled directory, and must hold no symlinked report.
-  try {
-    execFileSync('python3', [...publisherArgs(), '--check'], {
-      stdio: ['ignore', 'ignore', 'pipe'], timeout: 30000, env: { PATH: process.env.PATH || '/usr/bin:/bin' },
-    });
-  } catch (error) {
-    const code = String(error.stderr || '').trim().split('\n').pop();
-    throw new Error(/^[a-z_]+$/.test(code) ? code : 'output_check_failed');
+  if (canonicalDestination(OUT_DIR) === canonicalDestination(SCHEDULED_DIR)) {
+    throw new Error('output_must_be_isolated');
+  }
+  for (const path of [join(OUT_DIR, 'latest.json'), join(OUT_DIR, 'history.jsonl')]) {
+    try {
+      if (lstatSync(path).isSymbolicLink()) throw new Error('output_file_symlink_denied');
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
   }
 }
 validateOutputIsolation();
@@ -466,8 +470,12 @@ function publishReport() {
     latest: JSON.stringify(report, null, 2) + '\n',
     history: JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }),
   });
-  const publisher = publisherArgs();
+  // Values are passed as `--name=value`, so a path that starts with `-` stays a value.
+  const publisher = ['-I', fileURLToPath(new URL('./codeql_report_publish.py', import.meta.url)), `--output-dir=${OUT_DIR}`];
+  // The scanner and the publisher share the working directory, so the scope path is passed as given.
+  if (scopeFile) publisher.push(`--installation-scope=${scopeFile}`);
   try {
+    validateOutputIsolation();
     // The publisher needs only local files and stdin; it never receives the token.
     execFileSync('python3', publisher, {
       input: payload, stdio: ['pipe', 'ignore', 'ignore'], timeout: 30000,
