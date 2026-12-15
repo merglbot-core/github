@@ -334,12 +334,6 @@ require('node:module').syncBuiltinESMExports();
             return []
         return [json.loads(line) for line in self.calls.read_text().splitlines()]
 
-    def _fs_failure_preload(self, name, body):
-        preload = self.root / f"{name}.cjs"
-        preload.write_text("const fs = require('node:fs');\n" + body
-                           + "\nrequire('node:module').syncBuiltinESMExports();\n")
-        return preload
-
     def test_publication_leaves_only_the_report_files(self):
         for _ in range(2):
             result = self.run_scanner()
@@ -348,250 +342,15 @@ require('node:module').syncBuiltinESMExports();
         self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 2)
         self.assertEqual(json.loads(result.stdout), json.loads((self.output / "latest.json").read_text()))
 
-    def test_failed_replace_keeps_previous_report_and_scope_file(self):
-        self.assertEqual(self.run_scanner().returncode, 0)
-        previous = (self.output / "latest.json").read_bytes()
-        # An approved scope stored beside the reports must never be touched by publication.
-        inside = self.output / ".latest.json.pending"
-        approved = self.scope.read_bytes()
-        inside.write_bytes(approved)
-        self.scope = inside
-        preload = self._fs_failure_preload("rename-failure", """
-const rename = fs.renameSync;
-fs.renameSync = function(from, to) {
-  if (String(to).endsWith('latest.json')) throw Object.assign(new Error('EIO'), { code: 'EIO' });
-  return rename.apply(this, arguments);
-};""")
-        result = self.run_scanner(preload=preload)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
-        self.assertEqual((self.output / "latest.json").read_bytes(), previous)
-        self.assertEqual(inside.read_bytes(), json.dumps(json.loads(approved)).encode())
-        self.assertEqual(sorted(p.name for p in self.output.iterdir()),
-                         [".latest.json.pending", "history.jsonl", "latest.json"])
-        self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 2)
-
-    def test_failed_temporary_write_is_removed(self):
-        self.assertEqual(self.run_scanner().returncode, 0)
-        previous = (self.output / "latest.json").read_bytes()
-        preload = self._fs_failure_preload("temporary-write-failure", """
-const open = fs.openSync;
-const write = fs.writeSync;
-const temporary = new Set();
-fs.openSync = function(path, flags) {
-  const fd = open.apply(this, arguments);
-  if (flags === 'wx' && String(path).endsWith('.tmp')) temporary.add(fd);
-  return fd;
-};
-fs.writeSync = function(fd) {
-  if (temporary.has(fd)) return 0;
-  return write.apply(this, arguments);
-};""")
-        result = self.run_scanner(preload=preload)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
-        self.assertEqual((self.output / "latest.json").read_bytes(), previous)
-        self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["history.jsonl", "latest.json"])
-
-    def test_failed_history_append_does_not_replace_latest(self):
-        self.assertEqual(self.run_scanner().returncode, 0)
-        previous = (self.output / "latest.json").read_bytes()
-        history = (self.output / "history.jsonl").read_bytes()
-        preload = self._fs_failure_preload("history-failure", """
-const open = fs.openSync;
-fs.openSync = function(path, flags) {
-  if (String(path).endsWith('history.jsonl')) {
-    throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
-  }
-  return open.apply(this, arguments);
-};""")
-        result = self.run_scanner(fixture_mode="real_conflict", preload=preload)
+    def test_failed_publication_keeps_the_verdict_on_stdout_and_exits_incomplete(self):
+        self.output.mkdir()
+        os.chmod(self.output, 0o777)
+        result = self.run_scanner(fixture_mode="real_conflict")
         self.assertEqual(result.returncode, 1, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["status"], "CONFLICT")
         self.assertIn("report publication failed", report["errors"])
-        self.assertEqual((self.output / "latest.json").read_bytes(), previous)
-        self.assertEqual((self.output / "history.jsonl").read_bytes(), history)
-
-    def test_incomplete_history_line_is_terminated_before_the_next_record(self):
-        self.output.mkdir(mode=0o700)
-        (self.output / "history.jsonl").write_bytes(b'{"at":"2026-12-01T00:00:00Z","sta')
-        result = self.run_scanner()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        lines = (self.output / "history.jsonl").read_bytes().split(b"\n")
-        self.assertEqual(lines[-1], b"")
-        self.assertEqual(lines[0], b'{"at":"2026-12-01T00:00:00Z","sta')
-        self.assertEqual(json.loads(lines[1])["status"], "OK")
-
-    def test_scheduled_history_symlink_is_not_followed(self):
-        scheduled = self.root / ".merglbot" / "codeql-conflict"
-        scheduled.mkdir(parents=True)
-        target = self.root / "outside.jsonl"
-        target.write_text("sentinel\n")
-        (scheduled / "history.jsonl").symlink_to(target)
-        result = self.run_scanner(installation=False)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
-        self.assertEqual(target.read_text(), "sentinel\n")
-        self.assertFalse((scheduled / "latest.json").exists())
-
-    def test_installation_scope_cannot_alias_a_report_file(self):
-        original = self.scope
-        # run_scanner rewrites the scope as compact JSON; this independent copy is the expectation.
-        expected = json.dumps(json.loads(original.read_text())).encode()
-        for name, link in (("history.jsonl", False), ("latest.json", True)):
-            with self.subTest(name=name):
-                self.scope = original
-                if self.output.exists():
-                    for entry in self.output.iterdir():
-                        entry.unlink()
-                else:
-                    self.output.mkdir(mode=0o700)
-                if link:
-                    os.link(self.scope, self.output / name)
-                else:
-                    (self.output / name).write_bytes(original.read_bytes())
-                    self.scope = self.output / name
-                calls = len(self.calls_made())
-                result = self.run_scanner()
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(len(self.calls_made()), calls)
-                self.assertEqual((self.output / name).read_bytes(), expected)
-                self.assertEqual(self.scope.read_bytes(), expected)
-
-    def test_history_hardlinked_to_latest_is_refused(self):
-        self.assertEqual(self.run_scanner().returncode, 0)
-        latest = self.output / "latest.json"
-        previous = latest.read_bytes()
-        (self.output / "history.jsonl").unlink()
-        os.link(latest, self.output / "history.jsonl")
-        result = self.run_scanner()
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
-        self.assertEqual(latest.read_bytes(), previous)
-        json.loads(latest.read_text())
-
-    def test_short_history_write_fails_without_replacing_latest(self):
-        self.assertEqual(self.run_scanner().returncode, 0)
-        previous = (self.output / "latest.json").read_bytes()
-        preload = self._fs_failure_preload("short-history-write", """
-const open = fs.openSync;
-const close = fs.closeSync;
-const write = fs.writeSync;
-const history = new Set();
-fs.openSync = function(path) {
-  const fd = open.apply(this, arguments);
-  if (String(path).endsWith('history.jsonl')) history.add(fd);
-  return fd;
-};
-fs.closeSync = function(fd) {
-  history.delete(fd);
-  return close.apply(this, arguments);
-};
-fs.writeSync = function(fd, bytes, offset, length, position) {
-  if (history.has(fd)) return write(fd, bytes, offset, Math.floor(length / 2), position);
-  return write.apply(this, arguments);
-};""")
-        result = self.run_scanner(preload=preload)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
-        self.assertEqual((self.output / "latest.json").read_bytes(), previous)
-        self.assertFalse((self.output / "history.jsonl").read_bytes().endswith(b"\n"))
-
-    def test_history_with_another_link_is_not_written(self):
-        scheduled = self.root / "scheduled-history.jsonl"
-        scheduled.write_text("sentinel\n")
-        self.output.mkdir(mode=0o700)
-        os.link(scheduled, self.output / "history.jsonl")
-        result = self.run_scanner()
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertEqual(scheduled.read_text(), "sentinel\n")
-        self.assertFalse((self.output / "latest.json").exists())
-
-    def test_output_redirected_around_an_open_is_not_written(self):
-        # The redirect happens right before the open and is undone right after it, so every
-        # path-based check before and after the open sees the pinned directory again.
-        for target in ("history.jsonl", ".tmp"):
-            with self.subTest(target=target):
-                scheduled = self.root / ".merglbot" / "codeql-conflict"
-                scheduled.mkdir(parents=True, exist_ok=True)
-                for entry in scheduled.iterdir():
-                    entry.unlink()
-                (scheduled / "latest.json").write_text("sentinel")
-                (scheduled / "history.jsonl").write_text("sentinel\n")
-                before = {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in scheduled.iterdir()}
-                if self.output.exists():
-                    for entry in self.output.iterdir():
-                        entry.unlink()
-                else:
-                    self.output.mkdir(mode=0o700)
-                (self.output / "history.jsonl").write_text("")
-                moved = self.root / "moved-output"
-                preload = self._fs_failure_preload("redirect-around-open", """
-const open = fs.openSync;
-let redirected = false;
-fs.openSync = function(path) {
-  if (!redirected && String(path).endsWith(TARGET)) {
-    redirected = true;
-    fs.renameSync(OUTPUT, MOVED);
-    fs.symlinkSync(SCHEDULED, OUTPUT);
-    const tail = String(path).slice(String(path).lastIndexOf('/') + 1);
-    let fd;
-    try {
-      fd = open.call(this, SCHEDULED + '/' + tail, ...Array.prototype.slice.call(arguments, 1));
-    } finally {
-      fs.unlinkSync(OUTPUT);
-      fs.renameSync(MOVED, OUTPUT);
-    }
-    return fd;
-  }
-  return open.apply(this, arguments);
-};""".replace("TARGET", json.dumps(target)).replace("OUTPUT", json.dumps(str(self.output)))
-               .replace("MOVED", json.dumps(str(moved))).replace("SCHEDULED", json.dumps(str(scheduled))))
-                result = self.run_scanner(preload=preload)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
-                after = {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in scheduled.iterdir()
-                         if not p.name.endswith(".tmp")}
-                self.assertEqual(after, before)
-                self.assertEqual([p for p in scheduled.iterdir() if p.name.endswith(".tmp")
-                                  and p.stat().st_size], [])
-
-    def test_output_directory_writable_by_others_is_refused(self):
-        self.output.mkdir(mode=0o700)
-        os.chmod(self.output, 0o777)
-        result = self.run_scanner()
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
         self.assertEqual(list(self.output.iterdir()), [])
-
-    def test_history_that_is_not_a_regular_file_is_refused_without_blocking(self):
-        self.output.mkdir(mode=0o700)
-        os.mkfifo(self.output / "history.jsonl")
-        result = self.run_scanner()
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
-        self.assertFalse((self.output / "latest.json").exists())
-
-    def test_new_output_directory_is_private_under_a_permissive_umask(self):
-        previous = os.umask(0o002)
-        try:
-            result = self.run_scanner()
-        finally:
-            os.umask(previous)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.output.stat().st_mode & 0o777, 0o700)
-        self.assertEqual(self.run_scanner().returncode, 0)
-
-    def test_shared_ancestor_is_refused_before_creating_directories(self):
-        shared = self.root / "shared"
-        shared.mkdir()
-        os.chmod(shared, 0o777)
-        self.output = shared / "nested" / "output"
-        result = self.run_scanner()
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
-        self.assertEqual(list(shared.iterdir()), [])
 
     def test_exact_installation_scope_scans_without_user_or_org_discovery(self):
         result = self.run_scanner()
@@ -903,7 +662,7 @@ process.stderr.write = (chunk, ...args) => {
         scheduled = self.root / '.merglbot' / 'codeql-conflict'
         scheduled.mkdir(parents=True)
         (scheduled / 'latest.json').write_text('sentinel')
-        self.output.mkdir(mode=0o700)
+        self.output.mkdir()
         (self.output / 'latest.json').symlink_to(scheduled / 'latest.json')
         result = self.run_scanner()
         self.assertNotEqual(result.returncode, 0)
@@ -911,7 +670,7 @@ process.stderr.write = (chunk, ...args) => {
         self.assertEqual(self.calls_made(), [])
 
     def test_broken_output_file_symlink_is_denied(self):
-        self.output.mkdir(mode=0o700)
+        self.output.mkdir()
         (self.output / 'latest.json').symlink_to(self.root / 'missing-report.json')
         result = self.run_scanner()
         self.assertNotEqual(result.returncode, 0)

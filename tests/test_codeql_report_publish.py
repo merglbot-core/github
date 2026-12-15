@@ -1,0 +1,237 @@
+import importlib.util
+import io
+import json
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+MODULE = Path(__file__).resolve().parents[1] / "scripts/audit/codeql_report_publish.py"
+spec = importlib.util.spec_from_file_location("codeql_report_publish", MODULE)
+publisher = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(publisher)
+
+
+class ReportPublishTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(os.path.realpath(self.temp.name))
+        self.out = self.root / "out"
+
+    def tearDown(self):
+        for path in self.root.rglob("*"):
+            if path.is_dir() and not path.is_symlink():
+                os.chmod(path, 0o700)
+        self.temp.cleanup()
+
+    def publish(self, latest="{}\n", history='{"at":"x"}', **kwargs):
+        publisher.publish(str(self.out), latest, history, **kwargs)
+
+    def names(self, directory=None):
+        return sorted(p.name for p in (directory or self.out).iterdir())
+
+    def test_publishes_history_then_latest_with_private_modes(self):
+        previous = os.umask(0o002)
+        try:
+            self.publish('{"n": 1}\n', '{"n":1}')
+            self.publish('{"n": 2}\n', '{"n":2}')
+        finally:
+            os.umask(previous)
+        self.assertEqual(self.names(), ["history.jsonl", "latest.json"])
+        self.assertEqual((self.out / "latest.json").read_text(), '{"n": 2}\n')
+        self.assertEqual((self.out / "history.jsonl").read_text(), '{"n":1}\n{"n":2}\n')
+        self.assertEqual(stat.S_IMODE(self.out.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((self.out / "latest.json").stat().st_mode), 0o600)
+
+    def test_incomplete_history_line_is_terminated_first(self):
+        self.out.mkdir(mode=0o700)
+        (self.out / "history.jsonl").write_bytes(b'{"at":"torn')
+        self.publish(history='{"at":"next"}')
+        self.assertEqual((self.out / "history.jsonl").read_bytes(), b'{"at":"torn\n{"at":"next"}\n')
+
+    def assert_failure_keeps_previous(self, code=None, **patches):
+        self.publish("old\n", '{"n":1}')
+        history = (self.out / "history.jsonl").read_bytes()
+        with mock.patch.multiple(publisher.os, **patches):
+            with self.assertRaises((publisher.PublishError, OSError)) as raised:
+                self.publish("new\n", '{"n":2}')
+        if code:
+            self.assertEqual(str(raised.exception), code)
+        self.assertEqual((self.out / "latest.json").read_text(), "old\n")
+        self.assertEqual(self.names(), ["history.jsonl", "latest.json"])
+        return history
+
+    def test_failed_rename_keeps_previous_latest_and_removes_temporary(self):
+        self.assert_failure_keeps_previous(rename=mock.Mock(side_effect=OSError(5, "EIO")))
+        self.assertEqual(len((self.out / "history.jsonl").read_text().splitlines()), 2)
+
+    def test_failed_temporary_write_removes_temporary(self):
+        real_write, real_open, real_close = os.write, os.open, os.close
+        temporary = set()
+
+        def opener(name, flags, *args, **kwargs):
+            fd = real_open(name, flags, *args, **kwargs)
+            if str(name).endswith(".tmp"):
+                temporary.add(fd)
+            return fd
+
+        def closer(fd):
+            temporary.discard(fd)
+            return real_close(fd)
+
+        def writer(fd, data):
+            return 0 if fd in temporary else real_write(fd, data)
+        self.assert_failure_keeps_previous("short_write", open=opener, write=writer, close=closer)
+
+    def test_short_history_write_fails_before_latest(self):
+        real_write, real_open, real_close = os.write, os.open, os.close
+        history = set()
+
+        def opener(name, flags, *args, **kwargs):
+            fd = real_open(name, flags, *args, **kwargs)
+            if name == "history.jsonl":
+                history.add(fd)
+            return fd
+
+        def closer(fd):
+            # Descriptor numbers are reused; only the open history descriptor is short.
+            history.discard(fd)
+            return real_close(fd)
+
+        def writer(fd, data):
+            return real_write(fd, bytes(data)[: len(data) // 2]) if fd in history else real_write(fd, data)
+        self.assert_failure_keeps_previous("short_write", open=opener, write=writer, close=closer)
+        self.assertFalse((self.out / "history.jsonl").read_bytes().endswith(b"\n"))
+
+    def test_failed_history_open_leaves_both_files(self):
+        real_open = os.open
+
+        def opener(name, flags, *args, **kwargs):
+            if name == "history.jsonl":
+                raise OSError(28, "ENOSPC")
+            return real_open(name, flags, *args, **kwargs)
+        history = self.assert_failure_keeps_previous(open=opener)
+        self.assertEqual((self.out / "history.jsonl").read_bytes(), history)
+
+    def test_symlinked_report_names_are_refused_in_every_mode(self):
+        for name in ("latest.json", "history.jsonl"):
+            with self.subTest(name=name):
+                for entry in self.out.iterdir() if self.out.exists() else []:
+                    entry.unlink()
+                self.out.mkdir(mode=0o700, exist_ok=True)
+                target = self.root / "target"
+                target.write_text("sentinel")
+                (self.out / name).symlink_to(target)
+                with self.assertRaisesRegex(publisher.PublishError, "output_file_symlink_denied"):
+                    self.publish()
+                self.assertEqual(target.read_text(), "sentinel")
+
+    def test_history_with_another_link_or_special_file_is_refused(self):
+        other = self.root / "scheduled-history.jsonl"
+        other.write_text("sentinel\n")
+        self.out.mkdir(mode=0o700)
+        os.link(other, self.out / "history.jsonl")
+        with self.assertRaisesRegex(publisher.PublishError, "history_has_other_links"):
+            self.publish()
+        self.assertEqual(other.read_text(), "sentinel\n")
+        (self.out / "history.jsonl").unlink()
+        os.mkfifo(self.out / "history.jsonl")
+        with self.assertRaisesRegex(publisher.PublishError, "history_not_regular_file"):
+            self.publish()
+        self.assertFalse((self.out / "latest.json").exists())
+
+    def test_scope_aliasing_a_report_file_is_refused(self):
+        self.out.mkdir(mode=0o700)
+        scope = self.out / "history.jsonl"
+        scope.write_text('{"version":1}')
+        with self.assertRaisesRegex(publisher.PublishError, "output_aliases_installation_scope"):
+            self.publish(scope_file=str(scope))
+        self.assertEqual(scope.read_text(), '{"version":1}')
+
+    def test_missing_scope_is_not_a_publication_error(self):
+        self.publish(scope_file=str(self.root / "missing.json"))
+        self.assertTrue((self.out / "latest.json").exists())
+
+    def test_output_writable_by_others_is_refused(self):
+        self.out.mkdir()
+        os.chmod(self.out, 0o777)
+        with self.assertRaisesRegex(publisher.PublishError, "output_path_not_private"):
+            self.publish()
+        self.assertEqual(self.names(), [])
+
+    def test_shared_ancestor_is_refused_before_anything_is_created(self):
+        shared = self.root / "shared"
+        shared.mkdir()
+        os.chmod(shared, 0o777)
+        self.out = shared / "nested" / "out"
+        with self.assertRaisesRegex(publisher.PublishError, "output_path_not_private"):
+            self.publish()
+        self.assertEqual(self.names(shared), [])
+
+    def test_sticky_shared_ancestor_is_accepted(self):
+        shared = self.root / "sticky"
+        shared.mkdir()
+        os.chmod(shared, 0o1777)
+        self.out = shared / "out"
+        self.publish()
+        self.assertTrue((self.out / "latest.json").exists())
+
+    def test_private_symlink_component_is_followed(self):
+        real = self.root / "real"
+        (self.root / "link").symlink_to(real)
+        self.out = self.root / "link" / "out"
+        self.publish()
+        self.assertTrue((real / "out" / "latest.json").exists())
+
+    def test_symlink_component_in_a_shared_directory_is_refused(self):
+        shared = self.root / "shared"
+        shared.mkdir()
+        (shared / "link").symlink_to(self.root)
+        os.chmod(shared, 0o777)
+        self.out = shared / "link" / "out"
+        with self.assertRaisesRegex(publisher.PublishError, "output_path_not_private"):
+            self.publish()
+        self.assertFalse((self.root / "out").exists())
+
+    def test_redirect_after_pinning_cannot_move_any_write(self):
+        scheduled = self.root / "scheduled"
+        scheduled.mkdir(mode=0o700)
+        (scheduled / "latest.json").write_text("sentinel")
+        (scheduled / "history.jsonl").write_text("sentinel\n")
+        before = {p.name: p.read_bytes() for p in scheduled.iterdir()}
+        moved = self.root / "moved"
+        original = publisher.check_report_names
+
+        def redirect(dir_fd, scope):
+            # Runs after the directory is pinned and before any report write.
+            os.rename(self.out, moved)
+            os.symlink(scheduled, self.out)
+            return original(dir_fd, scope)
+        with mock.patch.object(publisher, "check_report_names", redirect):
+            self.publish("new\n", '{"n":1}')
+        self.assertEqual({p.name: p.read_bytes() for p in scheduled.iterdir()}, before)
+        self.assertEqual((moved / "latest.json").read_text(), "new\n")
+
+    def test_isolated_output_cannot_be_the_scheduled_directory(self):
+        self.out.mkdir(mode=0o700)
+        alias = self.root / "alias"
+        alias.symlink_to(self.out)
+        with self.assertRaisesRegex(publisher.PublishError, "output_must_be_isolated"):
+            publisher.publish(str(alias), "{}\n", "{}", scheduled_dir=str(self.out))
+        self.assertEqual(self.names(), [])
+
+    def test_cli_reports_one_error_code(self):
+        self.out.mkdir()
+        os.chmod(self.out, 0o777)
+        stderr = io.StringIO()
+        with mock.patch.object(publisher.sys, "stderr", stderr):
+            code = publisher.main(["--output-dir", str(self.out)],
+                                  io.StringIO(json.dumps({"latest": "{}\n", "history": "{}"})))
+        self.assertEqual(code, 1)
+        self.assertEqual(stderr.getvalue().strip(), "output_path_not_private")
+
+
+if __name__ == "__main__":
+    unittest.main()

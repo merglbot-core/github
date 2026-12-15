@@ -14,15 +14,9 @@
 //
 // Output: ~/.merglbot/codeql-conflict/latest.json (+ history jsonl). Exit codes:
 //   0 = swept, no conflict     2 = conflict(s) found     1 = scan, report publication or output delivery incomplete
-// Publication appends one durable history line first, then atomically replaces latest.json
-// (temporary file, fsync, rename, directory fsync). A reader sees either the complete previous
-// or the complete new latest.json, never a partial one. An interrupted append leaves at most one
-// incomplete history line, which the next run terminates and readers skip.
-// Threat model: one writer per output directory (the launchd job runs one instance; the
-// installation canary is a separate isolated directory). The output directory must be owned by
-// this user and not writable by others, and no ancestor may be writable by another user unless
-// it is sticky, so only this user or root could redirect a path during publication; the pinned
-// directory checks below detect such a redirect but do not claim to exclude it.
+// The report is published by codeql_report_publish.py: every file operation is relative to a
+// pinned directory descriptor (history first, then an atomic latest.json replace). When the
+// report cannot be made durable, the verdict still reaches stdout and the exit code is 1.
 // A partial sweep is reported as status=DEGRADED with the unswept repos named; it is
 // NOT a clean zero. The autonomy digest renders this file and flags staleness.
 //
@@ -30,10 +24,8 @@
 // Installation canary: --installation-scope <approved.json> --output-dir <isolated-dir>
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, mkdtempSync, chmodSync, rmSync, existsSync, lstatSync,
-  realpathSync, fstatSync, writeSync, openSync, closeSync, fsyncSync, renameSync, unlinkSync,
-  readSync, readdirSync, statSync, accessSync, constants as fsConstants } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { readFileSync,
+  mkdtempSync, chmodSync, rmSync, existsSync, lstatSync, realpathSync, fstatSync, writeSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve, dirname, basename } from 'node:path';
 
@@ -91,20 +83,14 @@ function canonicalDestination(path) {
   }
   return resolve(realpathSync(cursor), ...missing);
 }
-function validateOutputIsolation(directory = OUT_DIR) {
+function validateOutputIsolation() {
   if (!isolatedOutput) return;
-  if (canonicalDestination(directory) === canonicalDestination(SCHEDULED_DIR)) {
+  if (canonicalDestination(OUT_DIR) === canonicalDestination(SCHEDULED_DIR)) {
     throw new Error('output_must_be_isolated');
   }
-  const scope = statSync(scopeFile);
-  for (const path of [join(directory, 'latest.json'), join(directory, 'history.jsonl')]) {
-    if (canonicalDestination(path) === canonicalDestination(resolve(scopeFile))) {
-      throw new Error('output_aliases_installation_scope');
-    }
+  for (const path of [join(OUT_DIR, 'latest.json'), join(OUT_DIR, 'history.jsonl')]) {
     try {
-      const entry = lstatSync(path);
-      if (entry.isSymbolicLink()) throw new Error('output_file_symlink_denied');
-      if (entry.dev === scope.dev && entry.ino === scope.ino) throw new Error('output_aliases_installation_scope');
+      if (lstatSync(path).isSymbolicLink()) throw new Error('output_file_symlink_denied');
     } catch (error) {
       if (error.code !== 'ENOENT') throw error;
     }
@@ -476,190 +462,21 @@ function collect() {
     : report.conflicts.length ? 2 : 0;
 }
 
-function writeAll(fd, text) {
-  const bytes = Buffer.from(text);
-  for (let offset = 0; offset < bytes.length;) {
-    const remaining = bytes.length - offset;
-    const written = writeSync(fd, bytes, offset, remaining, null);
-    if (written <= 0 || written > remaining) throw new Error('short_write');
-    offset += written;
-  }
-}
-
-// Create the output directory and make every new directory entry durable in its parent.
-// The output directory's own entry is synced on every run, because an earlier run may have
-// been interrupted between creating it and syncing its parent.
-function ensureOutputDirectory() {
-  // The existing part of the path is checked before anything is created under it.
-  let existing = OUT_DIR;
-  while (!existsSync(existing)) existing = dirname(existing);
-  assertPrivatePath(realpathSync(existing), existing === OUT_DIR);
-  mkdirSync(OUT_DIR, { recursive: true, mode: 0o700 });
-  // An earlier run may have created several levels and stopped before syncing them, so
-  // every entry on the path to the root is synced. Only an ancestor this user can neither read
-  // nor write (for example root-owned 0711) is skipped: no entry of this user can be in it.
-  for (let cursor = OUT_DIR; dirname(cursor) !== cursor; cursor = dirname(cursor)) {
-    const parent = dirname(cursor);
-    let fd;
-    try {
-      fd = openSync(parent, 'r');
-    } catch (error) {
-      if (error.code !== 'EACCES') throw error;
-      try {
-        accessSync(parent, fsConstants.W_OK);
-      } catch {
-        continue;
-      }
-      throw error;
-    }
-    try { fsyncSync(fd); } finally { closeSync(fd); }
-  }
-}
-
-// The output directory is pinned once to its canonical path and inode. Every publication
-// path is derived from that canonical path, and the pin is checked again before each write, so a
-// redirect of the output path (for example to the scheduled directory) is detected.
-let pinned = null;
-function pinOutputDirectory() {
-  const real = realpathSync(OUT_DIR);
-  const fd = openSync(real, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
-  const entry = fstatSync(fd);
-  pinned = { real, dev: entry.dev, ino: entry.ino, fd };
-  assertPinned();
-  assertPrivatePath(real);
-}
-// Directory entries are synced through the descriptor opened at pinning, never by path.
-function fsyncPinned() {
-  fsyncSync(pinned.fd);
-}
-function unpinOutputDirectory() {
-  if (pinned) closeSync(pinned.fd);
-}
-
-// The output directory belongs to this user and is not writable by others; every ancestor is
-// owned by this user or root and writable by others only when sticky (for example /tmp).
-function assertPrivatePath(real, isOutput = true) {
-  const uid = process.getuid();
-  for (let cursor = real; ; cursor = dirname(cursor)) {
-    const { uid: owner, mode } = statSync(cursor);
-    const shared = (mode & 0o022) !== 0;
-    if (cursor === real && isOutput ? owner !== uid || shared
-      : (owner !== uid && owner !== 0) || (shared && (mode & 0o1000) === 0)) {
-      throw new Error('output_path_not_private');
-    }
-    if (dirname(cursor) === cursor) return;
-  }
-}
-function assertPinned() {
-  const entry = lstatSync(pinned.real);
-  if (!entry.isDirectory() || entry.dev !== pinned.dev || entry.ino !== pinned.ino
-      || realpathSync(pinned.real) !== pinned.real || realpathSync(OUT_DIR) !== pinned.real) {
-    throw new Error('output_directory_changed');
-  }
-  if (isolatedOutput && existsSync(SCHEDULED_DIR)) {
-    const scheduled = statSync(SCHEDULED_DIR);
-    if (scheduled.dev === pinned.dev && scheduled.ino === pinned.ino) throw new Error('output_must_be_isolated');
-  }
-}
-const pinnedPath = name => join(pinned.real, name);
-// Node has no openat, so a file is opened by path and then proven to be the pinned directory's
-// entry before anything is written to it: the pin still holds, the entry at that name is the
-// opened inode, and the inode has no other link (so it cannot also be, for example, the
-// scheduled history). A redirect between the check and the open therefore fails here.
-function assertOpenedInPinned(fd, name) {
-  const opened = fstatSync(fd);
-  assertPinned();
-  const entry = lstatSync(pinnedPath(name));
-  if (!opened.isFile() || opened.nlink !== 1 || entry.dev !== opened.dev || entry.ino !== opened.ino) {
-    throw new Error('opened_file_outside_pinned_directory');
-  }
-}
-// The history file is never followed through a symlink and has no other link.
-// A final line left incomplete by an interrupted run is terminated first, so this run's line
-// stays parseable on its own. The record is written by one append; a short write is a failed
-// publication rather than a continued write that a concurrent appender could interleave.
-function appendHistory(text) {
-  const flags = fsConstants.O_RDWR | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW
-    | fsConstants.O_NONBLOCK;
-  assertPinned();
-  const fd = openSync(pinnedPath('history.jsonl'), flags, 0o600);
-  try {
-    const history = fstatSync(fd);
-    if (!history.isFile()) throw new Error('history_not_regular_file');
-    assertOpenedInPinned(fd, 'history.jsonl');
-    // A second name for the history (for example the scheduled history) is never written.
-    if (history.nlink !== 1) throw new Error('history_has_other_links');
-    try {
-      const latest = lstatSync(pinnedPath('latest.json'));
-      if (latest.dev === history.dev && latest.ino === history.ino) throw new Error('history_aliases_latest');
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-    const { size } = history;
-    let prefix = '';
-    if (size > 0) {
-      const last = Buffer.alloc(1);
-      if (readSync(fd, last, 0, 1, size - 1) !== 1) throw new Error('history_unreadable');
-      if (last[0] !== 0x0a) prefix = '\n';
-    }
-    const record = Buffer.from(prefix + text);
-    if (writeSync(fd, record, 0, record.length, null) !== record.length) throw new Error('short_write');
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  fsyncPinned();
-}
-
-// The temporary name is unique and created exclusively, so it can never be an existing
-// file (for example the installation scope); only that file is removed on failure. The rename
-// and the failure cleanup name that random entry inside the pinned directory, so after a
-// redirect they find no such entry and fail instead of touching another directory. A
-// temporary left by a killed run stays as a hidden file; nothing removes files by pattern.
-function replaceAtomically(path, text) {
-  const name = `.${basename(path)}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
-  const temporary = join(dirname(path), name);
-  assertPinned();
-  const fd = openSync(temporary, 'wx', 0o600);
-  let pending = true;
-  try {
-    try {
-      assertOpenedInPinned(fd, name);
-      writeAll(fd, text);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    assertPinned();
-    renameSync(temporary, path);
-    pending = false;
-    fsyncPinned();
-    assertPinned();
-  } finally {
-    if (pending) {
-      try {
-        assertPinned();
-        unlinkSync(temporary);
-      } catch { /* the original error is reported */ }
-    }
-  }
-}
-
 function publishReport() {
   report.finished_at = new Date().toISOString();
+  const payload = JSON.stringify({
+    latest: JSON.stringify(report, null, 2) + '\n',
+    history: JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }),
+  });
+  const publisher = [ '-I', new URL('./codeql_report_publish.py', import.meta.url).pathname, '--output-dir', OUT_DIR ];
+  if (scopeFile) publisher.push('--installation-scope', resolve(scopeFile), '--scheduled-dir', SCHEDULED_DIR);
   try {
     validateOutputIsolation();
-    ensureOutputDirectory();
-    pinOutputDirectory();
-    validateOutputIsolation(pinned.real);
-    appendHistory(JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
-    replaceAtomically(pinnedPath('latest.json'), JSON.stringify(report, null, 2) + '\n');
+    execFileSync('python3', publisher, { input: payload, stdio: ['pipe', 'ignore', 'ignore'], timeout: 30000 });
   } catch {
     // The verdict still reaches stdout. Durable publication of this run was not confirmed.
     report.errors.push('report publication failed');
     process.exitCode = 1;
-  } finally {
-    unpinOutputDirectory();
   }
   return wantJson ? JSON.stringify(report) + '\n'
     : `codeql-conflict-scan ${report.status}: swept ${report.repos_swept}/${report.repos_active} active repos in ${Object.keys(report.orgs).length} orgs; default-setup=${report.default_setup_configured} advanced=${report.advanced_workflow} conflicts=${report.conflicts.length} unswept=${report.unswept.length} unreadable=${report.unreadable.length}\n`;
