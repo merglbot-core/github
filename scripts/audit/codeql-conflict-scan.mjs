@@ -486,8 +486,9 @@ function publishReport() {
     report.errors.push('report publication failed');
     process.exitCode = 1;
   }
+  const published = !report.errors.includes('report publication failed');
   return wantJson ? JSON.stringify(report) + '\n'
-    : `codeql-conflict-scan ${report.status}: swept ${report.repos_swept}/${report.repos_active} active repos in ${Object.keys(report.orgs).length} orgs; default-setup=${report.default_setup_configured} advanced=${report.advanced_workflow} conflicts=${report.conflicts.length} unswept=${report.unswept.length} unreadable=${report.unreadable.length}\n`;
+    : `codeql-conflict-scan ${report.status}: swept ${report.repos_swept}/${report.repos_active} active repos in ${Object.keys(report.orgs).length} orgs; default-setup=${report.default_setup_configured} advanced=${report.advanced_workflow} conflicts=${report.conflicts.length} unswept=${report.unswept.length} unreadable=${report.unreadable.length}${published ? '' : '; report publication failed'}\n`;
 }
 
 function writeStream(stream, text) {

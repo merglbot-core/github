@@ -371,7 +371,16 @@ exec "{real}" "$@"
         self.assertEqual(json.loads(recorded.read_text()), [])
 
     def test_scope_path_starting_with_a_dash_reaches_the_publisher(self):
+        import shutil
         (self.root / "-scope.json").write_bytes(self.scope.read_bytes())
+        real = shutil.which("python3")
+        recorded = self.root / "publisher-args.json"
+        wrapper = self.bin / "python3"
+        wrapper.write_text(f"""#!/bin/sh
+"{real}" -I -c 'import json, sys; json.dump(sys.argv[2:], open(sys.argv[1], "w"))' "{recorded}" "$@"
+exec "{real}" "$@"
+""")
+        wrapper.chmod(0o755)
         cwd = os.getcwd()
         os.chdir(self.root)
         try:
@@ -379,8 +388,18 @@ exec "{real}" "$@"
             result = self.run_scanner()
         finally:
             os.chdir(cwd)
+            wrapper.unlink()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--installation-scope=-scope.json", json.loads(recorded.read_text()))
         self.assertTrue((self.output / "latest.json").exists())
+
+    def test_failed_publication_is_named_in_the_text_summary(self):
+        self.output.mkdir()
+        os.chmod(self.output, 0o777)
+        result = self.run_scanner(json_report=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("codeql-conflict-scan OK", result.stdout)
+        self.assertIn("report publication failed", result.stdout)
 
     def test_exact_installation_scope_scans_without_user_or_org_discovery(self):
         result = self.run_scanner()

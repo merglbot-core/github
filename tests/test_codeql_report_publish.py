@@ -210,6 +210,14 @@ class ReportPublishTest(unittest.TestCase):
             self.publish(scope_file=str(scope))
         self.assertEqual(scope.read_text(), '{"version":1}')
 
+    def test_missing_scope_naming_a_report_file_is_refused(self):
+        self.out.mkdir(mode=0o700)
+        for name in ("latest.json", "history.jsonl"):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(publisher.PublishError, "output_aliases_installation_scope"):
+                    self.publish(scope_file=str(self.out / name))
+                self.assertEqual(self.names(), [])
+
     def test_missing_scope_is_not_a_publication_error(self):
         self.publish(scope_file=str(self.root / "missing.json"))
         self.assertTrue((self.out / "latest.json").exists())
