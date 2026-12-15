@@ -297,10 +297,8 @@ require('node:module').syncBuiltinESMExports();
         self.assertEqual((self.output / "latest.json").read_text(), previous)
         self.assertEqual([p.name for p in self.output.iterdir() if p.name.endswith(".tmp")], [])
 
-    def test_report_is_private_under_any_umask_and_inherited_acl(self):
+    def test_report_is_private_under_any_umask(self):
         self.output.mkdir()
-        if sys.platform == "darwin":
-            subprocess.run(["/bin/chmod", "+a", "everyone allow read,file_inherit,directory_inherit", str(self.output)], check=True)
         # The temporary report is created under a umask that removes the owner's write bit
         # (applied around that one call, so the gh fixtures keep working).
         preload = self.root / "umask.cjs"
@@ -308,7 +306,7 @@ require('node:module').syncBuiltinESMExports();
 const fs = require('node:fs');
 const open = fs.openSync;
 fs.openSync = function(path, ...rest) {
-  if (!String(path).includes('.tmp/')) return open.call(this, path, ...rest);
+  if (!String(path).endsWith('.tmp')) return open.call(this, path, ...rest);
   const previous = process.umask(0o277);
   try { return open.call(this, path, ...rest); } finally { process.umask(previous); }
 };
@@ -316,19 +314,24 @@ require('node:module').syncBuiltinESMExports();
 """)
         result = self.run_scanner(preload=preload)
         self.assertEqual(result.returncode, 0, result.stderr)
-        latest = self.output / "latest.json"
-        self.assertEqual(stat.S_IMODE(latest.stat().st_mode), 0o600)
-        if sys.platform == "darwin":
-            # Positive control: a file created directly in the directory inherits the entry.
-            control = self.output / "control"
-            control.write_text("x")
-            inherited = subprocess.run(["/bin/ls", "-le", str(control)], capture_output=True, text=True, check=True).stdout
-            self.assertIn("everyone", inherited)
-            control.unlink()
-            listing = subprocess.run(["/bin/ls", "-le", str(latest)], capture_output=True, text=True, check=True).stdout
-            self.assertNotIn("everyone", listing)
+        self.assertEqual(stat.S_IMODE((self.output / "latest.json").stat().st_mode), 0o600)
         # The next run can replace it again.
         self.assertEqual(self.run_scanner(preload=preload).returncode, 0)
+
+    def test_publication_runs_no_helper_process(self):
+        preload = self.root / "no-helper.cjs"
+        preload.write_text("""
+const cp = require('node:child_process');
+const run = cp.execFileSync;
+cp.execFileSync = function(file, ...rest) {
+  if (file !== 'gh' && !String(file).endsWith('/gh') && file !== 'ruby') throw new Error('helper-called:' + file);
+  return run.call(this, file, ...rest);
+};
+require('node:module').syncBuiltinESMExports();
+""")
+        result = self.run_scanner(preload=preload)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("helper-called", result.stderr)
 
     def test_non_regular_report_name_is_refused(self):
         self.output.mkdir()
@@ -336,26 +339,6 @@ require('node:module').syncBuiltinESMExports();
         result = self.run_scanner()
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(stat.S_ISFIFO((self.output / "latest.json").lstat().st_mode))
-
-    def test_file_this_run_did_not_create_is_never_removed(self):
-        preload = self.root / "foreign-file.cjs"
-        preload.write_text("""
-const fs = require('node:fs');
-const open = fs.openSync;
-fs.openSync = function(path, flags, ...rest) {
-  if (String(path).includes('.tmp/') && flags === 'wx') {
-    // Another writer created the file in the working directory first.
-    fs.writeFileSync(path, 'foreign');
-  }
-  return open.call(this, path, flags, ...rest);
-};
-require('node:module').syncBuiltinESMExports();
-""")
-        result = self.run_scanner(preload=preload)
-        self.assertNotEqual(result.returncode, 0)
-        work = [p for p in self.output.iterdir() if p.name.endswith(".tmp")]
-        self.assertEqual(len(work), 1)
-        self.assertEqual((work[0] / "latest.json").read_text(), "foreign")
 
     def test_scheduled_symlinked_report_is_not_replaced(self):
         target = self.root / "elsewhere.json"
@@ -374,14 +357,13 @@ require('node:module').syncBuiltinESMExports();
         preload = self.root / "foreign-temp.cjs"
         preload.write_text("""
 const fs = require('node:fs');
-const mkdir = fs.mkdirSync;
-fs.mkdirSync = function(path, ...rest) {
-  if (String(path).endsWith('.tmp')) {
+const open = fs.openSync;
+fs.openSync = function(path, flags, ...rest) {
+  if (String(path).endsWith('.tmp') && flags === 'wx') {
     // Another process owns this name already.
-    mkdir.call(this, path);
-    fs.writeFileSync(require('node:path').join(String(path), 'foreign'), 'foreign');
+    fs.writeFileSync(path, 'foreign');
   }
-  return mkdir.call(this, path, ...rest);
+  return open.call(this, path, flags, ...rest);
 };
 require('node:module').syncBuiltinESMExports();
 """)
@@ -389,7 +371,7 @@ require('node:module').syncBuiltinESMExports();
         self.assertNotEqual(result.returncode, 0)
         foreign = [p for p in self.output.iterdir() if p.name.endswith(".tmp")]
         self.assertEqual(len(foreign), 1)
-        self.assertEqual((foreign[0] / "foreign").read_text(), "foreign")
+        self.assertEqual(foreign[0].read_text(), "foreign")
 
     def test_regular_stdout_file_retries_short_writes_and_fails_on_no_progress(self):
         for blocked in (False, True):
