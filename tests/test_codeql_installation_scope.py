@@ -497,7 +497,6 @@ fs.writeSync = function(fd, bytes, offset, length, position) {
         self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
         self.assertEqual((self.output / "latest.json").read_bytes(), previous)
         self.assertFalse((self.output / "history.jsonl").read_bytes().endswith(b"\n"))
-        self.assertFalse((self.output / ".publish.lock").exists())
 
     def test_history_with_another_link_is_not_written(self):
         scheduled = self.root / "scheduled-history.jsonl"
@@ -509,34 +508,25 @@ fs.writeSync = function(fd, bytes, offset, length, position) {
         self.assertEqual(scheduled.read_text(), "sentinel\n")
         self.assertFalse((self.output / "latest.json").exists())
 
-    def test_lock_of_a_dead_writer_is_taken_over_and_foreign_lock_fails(self):
-        self.output.mkdir()
-        lock = self.output / ".publish.lock"
-        lock.write_text("999999\n")
-        self.assertEqual(self.run_scanner().returncode, 0)
-        self.assertFalse(lock.exists())
-        lock.write_text("not a lock\n")
-        result = self.run_scanner()
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertEqual(lock.read_text(), "not a lock\n")
-
-    def test_output_redirected_while_waiting_for_the_lock_is_not_written(self):
+    def test_output_redirected_after_pinning_is_not_written(self):
         scheduled = self.root / ".merglbot" / "codeql-conflict"
         scheduled.mkdir(parents=True)
         (scheduled / "latest.json").write_text("sentinel")
         (scheduled / "history.jsonl").write_text("sentinel\n")
+        before = {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in scheduled.iterdir()}
         self.output.mkdir()
         moved = self.root / "moved-output"
         preload = self._fs_failure_preload("redirect-during-lock", """
-const open = fs.openSync;
+const readdir = fs.readdirSync;
 let redirected = false;
-fs.openSync = function(path, flags) {
-  if (!redirected && flags === 'wx' && String(path).endsWith('.publish.lock')) {
+fs.readdirSync = function() {
+  // Runs after the output directory is pinned and before any report write.
+  if (!redirected) {
     redirected = true;
     fs.renameSync(OUTPUT, MOVED);
     fs.symlinkSync(SCHEDULED, OUTPUT);
   }
-  return open.apply(this, arguments);
+  return readdir.apply(this, arguments);
 };""".replace("OUTPUT", json.dumps(str(self.output))).replace("MOVED", json.dumps(str(moved)))
        .replace("SCHEDULED", json.dumps(str(scheduled))))
         result = self.run_scanner(preload=preload)
@@ -544,7 +534,24 @@ fs.openSync = function(path, flags) {
         self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
         self.assertEqual((scheduled / "latest.json").read_text(), "sentinel")
         self.assertEqual((scheduled / "history.jsonl").read_text(), "sentinel\n")
-        self.assertEqual(sorted(p.name for p in scheduled.iterdir()), ["history.jsonl", "latest.json"])
+        self.assertEqual({p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in scheduled.iterdir()}, before)
+        self.assertEqual(sorted(p.name for p in moved.iterdir()), [])
+
+    def test_output_directory_writable_by_others_is_refused(self):
+        self.output.mkdir()
+        os.chmod(self.output, 0o777)
+        result = self.run_scanner()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
+        self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_history_that_is_not_a_regular_file_is_refused_without_blocking(self):
+        self.output.mkdir()
+        os.mkfifo(self.output / "history.jsonl")
+        result = self.run_scanner()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
+        self.assertFalse((self.output / "latest.json").exists())
 
     def test_orphaned_temporary_of_a_dead_writer_is_removed(self):
         self.output.mkdir()

@@ -18,6 +18,11 @@
 // (temporary file, fsync, rename, directory fsync). A reader sees either the complete previous
 // or the complete new latest.json, never a partial one. An interrupted append leaves at most one
 // incomplete history line, which the next run terminates and readers skip.
+// Threat model: one writer per output directory (the launchd job runs one instance; the
+// installation canary is a separate isolated directory). The output directory must be owned by
+// this user and not writable by others, and no ancestor may be writable by another user unless
+// it is sticky, so only this user or root could redirect a path during publication; the pinned
+// directory checks below detect such a redirect but do not claim to exclude it.
 // A partial sweep is reported as status=DEGRADED with the unswept repos named; it is
 // NOT a clean zero. The autonomy digest renders this file and flags staleness.
 //
@@ -86,13 +91,13 @@ function canonicalDestination(path) {
   }
   return resolve(realpathSync(cursor), ...missing);
 }
-function validateOutputIsolation() {
+function validateOutputIsolation(directory = OUT_DIR) {
   if (!isolatedOutput) return;
-  if (canonicalDestination(OUT_DIR) === canonicalDestination(SCHEDULED_DIR)) {
+  if (canonicalDestination(directory) === canonicalDestination(SCHEDULED_DIR)) {
     throw new Error('output_must_be_isolated');
   }
   const scope = statSync(scopeFile);
-  for (const path of [join(OUT_DIR, 'latest.json'), join(OUT_DIR, 'history.jsonl')]) {
+  for (const path of [join(directory, 'latest.json'), join(directory, 'history.jsonl')]) {
     if (canonicalDestination(path) === canonicalDestination(resolve(scopeFile))) {
       throw new Error('output_aliases_installation_scope');
     }
@@ -499,9 +504,8 @@ function ensureOutputDirectory() {
 }
 
 // The output directory is pinned once to its canonical path and inode. Every publication
-// path is derived from that canonical path, and the pin is checked again after waiting for the
-// lock and before each write, so redirecting the output path (for example to the scheduled
-// directory) during publication fails instead of writing elsewhere.
+// path is derived from that canonical path, and the pin is checked again before each write, so a
+// redirect of the output path (for example to the scheduled directory) is detected.
 let pinned = null;
 function pinOutputDirectory() {
   const real = realpathSync(OUT_DIR);
@@ -509,6 +513,22 @@ function pinOutputDirectory() {
   if (!entry.isDirectory()) throw new Error('output_not_directory');
   pinned = { real, dev: entry.dev, ino: entry.ino };
   assertPinned();
+  assertPrivatePath(real);
+}
+
+// The output directory belongs to this user and is not writable by others; every ancestor is
+// owned by this user or root and writable by others only when sticky (for example /tmp).
+function assertPrivatePath(real) {
+  const uid = process.getuid();
+  for (let cursor = real; ; cursor = dirname(cursor)) {
+    const { uid: owner, mode } = statSync(cursor);
+    const shared = (mode & 0o022) !== 0;
+    if (cursor === real ? owner !== uid || shared
+      : (owner !== uid && owner !== 0) || (shared && (mode & 0o1000) === 0)) {
+      throw new Error('output_path_not_private');
+    }
+    if (dirname(cursor) === cursor) return;
+  }
 }
 function assertPinned() {
   const entry = lstatSync(pinned.real);
@@ -522,55 +542,18 @@ function assertPinned() {
   }
 }
 const pinnedPath = name => join(pinned.real, name);
-const LOCK_OWNER = /^([1-9][0-9]*)\n$/;
-function pause(milliseconds) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
-}
-
-// One writer publishes at a time. A lock left by a dead writer is removed; any other content
-// (for example a file the run does not own) keeps the lock and fails the publication.
-function acquirePublishLock() {
-  const deadline = Date.now() + 5000;
-  for (;;) {
-    try {
-      const fd = openSync(pinnedPath('.publish.lock'), 'wx', 0o600);
-      try { writeAll(fd, `${process.pid}\n`); } finally { closeSync(fd); }
-      return;
-    } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-    }
-    let owner = null;
-    try {
-      if (lstatSync(pinnedPath('.publish.lock')).isFile()) owner = LOCK_OWNER.exec(readFileSync(pinnedPath('.publish.lock'), 'utf8'));
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-      continue;
-    }
-    if (owner && !processAlive(Number(owner[1]))) {
-      try { unlinkSync(pinnedPath('.publish.lock')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-      continue;
-    }
-    if (Date.now() > deadline) throw new Error('publish_lock_busy');
-    pause(50);
-  }
-}
-
-function releasePublishLock() {
-  try {
-    if (readFileSync(pinnedPath('.publish.lock'), 'utf8') === `${process.pid}\n`) unlinkSync(pinnedPath('.publish.lock'));
-  } catch { /* nothing left to release */ }
-}
-
 // The history file is never followed through a symlink and has no other link.
 // A final line left incomplete by an interrupted run is terminated first, so this run's line
 // stays parseable on its own. The record is written by one append; a short write is a failed
 // publication rather than a continued write that a concurrent appender could interleave.
 function appendHistory(text) {
-  const flags = fsConstants.O_RDWR | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW;
+  const flags = fsConstants.O_RDWR | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW
+    | fsConstants.O_NONBLOCK;
   assertPinned();
   const fd = openSync(pinnedPath('history.jsonl'), flags, 0o600);
   try {
     const history = fstatSync(fd);
+    if (!history.isFile()) throw new Error('history_not_regular_file');
     // A second name for the history (for example the scheduled history) is never written.
     if (history.nlink !== 1) throw new Error('history_has_other_links');
     try {
@@ -654,17 +637,10 @@ function publishReport() {
     validateOutputIsolation();
     ensureOutputDirectory();
     pinOutputDirectory();
-    acquirePublishLock();
-    try {
-      // The lock wait is the longest window; the directory and its files are checked again.
-      assertPinned();
-      validateOutputIsolation();
-      removeOrphanedTemporaries();
-      appendHistory(JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
-      replaceAtomically(pinnedPath('latest.json'), JSON.stringify(report, null, 2) + '\n');
-    } finally {
-      releasePublishLock();
-    }
+    validateOutputIsolation(pinned.real);
+    removeOrphanedTemporaries();
+    appendHistory(JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
+    replaceAtomically(pinnedPath('latest.json'), JSON.stringify(report, null, 2) + '\n');
   } catch {
     // The verdict still reaches stdout. Durable publication of this run was not confirmed.
     report.errors.push('report publication failed');
