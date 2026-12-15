@@ -41,6 +41,15 @@ class PublishError(Exception):
     pass
 
 
+def _reject_constant(name):
+    # NaN and the infinities are not JSON; a JavaScript reader could not parse them.
+    raise ValueError(name)
+
+
+def _loads(text):
+    return json.loads(text, parse_constant=_reject_constant)
+
+
 def _shared(mode):
     return mode & (stat.S_IWGRP | stat.S_IWOTH)
 
@@ -90,10 +99,11 @@ def open_output_directory(path):
             except FileNotFoundError:
                 try:
                     os.mkdir(name, 0o700, dir_fd=fd)
-                    _fsync(fd)
                 except FileExistsError:
                     # Another run created it first; it is reopened and checked like any other.
                     pass
+                # Both runs make the new entry durable before relying on it.
+                _fsync(fd)
                 child = os.open(name, DIR_FLAGS, dir_fd=fd)
             except OSError as error:
                 if error.errno not in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK):
@@ -185,7 +195,7 @@ def _repair_history_tail(fd, size):
         start = block_start
     fragment = _pread_exact(fd, end - start, start)
     try:
-        json.loads(fragment)
+        _loads(fragment)
         return b"\n"
     except ValueError:
         os.ftruncate(fd, start)
@@ -292,13 +302,13 @@ def main(argv=None, stdin=None):
     parser.add_argument("--installation-scope")
     args = parser.parse_args(argv)
     try:
-        payload = json.load(stdin if stdin is not None else sys.stdin)
+        payload = _loads((stdin if stdin is not None else sys.stdin).read())
         if (not isinstance(payload, dict) or not isinstance(payload.get("latest"), str)
                 or not isinstance(payload.get("history"), str) or "\n" in payload["history"]):
             raise PublishError("invalid_payload")
         # Both texts must be JSON objects, so no publication can store an unreadable report.
-        if not (isinstance(json.loads(payload["latest"]), dict)
-                and isinstance(json.loads(payload["history"]), dict)):
+        if not (isinstance(_loads(payload["latest"]), dict)
+                and isinstance(_loads(payload["history"]), dict)):
             raise PublishError("invalid_payload")
         publish(args.output_dir, payload["latest"], payload["history"], args.installation_scope)
     except (PublishError, OSError, ValueError) as error:

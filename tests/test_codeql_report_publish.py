@@ -291,33 +291,37 @@ class ReportPublishTest(unittest.TestCase):
         self.publish(history='{"n":2}')
         self.assertEqual(history.read_bytes(), b'{"n":1}\n{"n":2}\n')
 
-    def test_history_stays_locked_until_latest_is_replaced(self):
+    def test_history_stays_locked_until_latest_is_renamed(self):
         import fcntl
         self.out.mkdir(mode=0o700)
-        real_replace = publisher.replace_latest
+        real_rename = publisher.os.rename
         seen = []
 
-        def replace(dir_fd, text):
+        def rename(src, dst, **kwargs):
             with (self.out / "history.jsonl").open("rb") as other:
                 try:
                     fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     seen.append("unlocked")
                 except BlockingIOError:
                     seen.append("locked")
-            return real_replace(dir_fd, text)
-        with mock.patch.object(publisher, "replace_latest", replace):
+            return real_rename(src, dst, **kwargs)
+        with mock.patch.object(publisher.os, "rename", rename):
             self.publish()
         self.assertEqual(seen, ["locked"])
 
-    def test_directory_created_concurrently_is_reopened(self):
+    def test_directory_created_concurrently_is_reopened_and_synced(self):
         real_mkdir = os.mkdir
+        synced = []
 
         def racing(name, mode=0o777, *, dir_fd=None):
             real_mkdir(name, mode, dir_fd=dir_fd)
             raise FileExistsError(name)
-        with mock.patch.object(publisher.os, "mkdir", racing):
+        with mock.patch.object(publisher.os, "mkdir", racing), \
+                mock.patch.object(publisher, "_fsync", side_effect=lambda fd: synced.append(os.fstat(fd).st_ino)):
             self.publish()
         self.assertTrue((self.out / "latest.json").exists())
+        # The parent of the concurrently created output was synced by this run as well.
+        self.assertIn(self.out.parent.stat().st_ino, synced)
 
     def test_relative_symlink_with_parent_steps_is_followed(self):
         reports = self.root / "reports"
@@ -337,6 +341,22 @@ class ReportPublishTest(unittest.TestCase):
                     code = publisher.main(["--output-dir", str(self.out)], io.StringIO(json.dumps(payload)))
                 self.assertEqual(code, 1)
                 self.assertFalse(self.out.exists())
+
+    def test_non_json_constants_are_refused(self):
+        for payload in ('{"latest": "{\\"n\\": NaN}", "history": "{}"}',
+                        '{"latest": "{}", "history": "{\\"n\\": Infinity}"}'):
+            with self.subTest(payload=payload):
+                stderr = io.StringIO()
+                with mock.patch.object(publisher.sys, "stderr", stderr):
+                    code = publisher.main(["--output-dir", str(self.out)], io.StringIO(payload))
+                self.assertEqual(code, 1)
+                self.assertFalse(self.out.exists())
+
+    def test_tail_with_a_non_json_constant_is_cut_off(self):
+        self.out.mkdir(mode=0o700)
+        (self.out / "history.jsonl").write_bytes(b'{"n":1}\n{"n":NaN}')
+        self.publish(history='{"n":2}')
+        self.assertEqual((self.out / "history.jsonl").read_bytes(), b'{"n":1}\n{"n":2}\n')
 
     def test_cli_reports_one_error_code(self):
         self.out.mkdir()
