@@ -65,14 +65,15 @@ def _identity(st):
     return (st.st_dev, st.st_ino)
 
 
-def open_output_directory(path, scheduled=None):
+def open_output_directory(path, create=True, scheduled=None):
     """Walk the absolute path component by component and return a descriptor of the output.
 
     The walk keeps a stack of checked directory descriptors, so ".." in a symlink target steps
     back to an already checked directory. Missing components are created 0700 under their
     checked parent. A symlink component is followed only when it is owned by this user or root
-    and lies in a checked directory. `scheduled` is the identity of the (pinned, existing)
-    scheduled directory; the walk refuses to enter it, so nothing inside it is reached.
+    and lies in a checked directory. With `create=False` (the isolated canary) nothing is
+    created, so no alias can create a directory anywhere. `scheduled` is the identity of the
+    existing scheduled directory; the walk refuses to enter it.
     """
     if not os.path.isabs(path):
         raise PublishError("output_path_not_absolute")
@@ -93,8 +94,14 @@ def open_output_directory(path, scheduled=None):
             try:
                 child = os.open(name, DIR_FLAGS, dir_fd=fd)
             except FileNotFoundError:
-                os.mkdir(name, 0o700, dir_fd=fd)
-                _fsync(fd)
+                if not create:
+                    raise PublishError("output_directory_missing")
+                try:
+                    os.mkdir(name, 0o700, dir_fd=fd)
+                    _fsync(fd)
+                except FileExistsError:
+                    # Another run created it first; it is reopened and checked like any other.
+                    pass
                 child = os.open(name, DIR_FLAGS, dir_fd=fd)
             except OSError as error:
                 if error.errno not in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK):
@@ -209,7 +216,8 @@ def _lock(fd, timeout=5.0):
             time.sleep(0.05)
 
 
-def append_history(dir_fd, record):
+def open_history(dir_fd):
+    """Open and lock the history. The caller holds the lock until latest.json is replaced."""
     flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
     fd = os.open("history.jsonl", flags, 0o600, dir_fd=dir_fd)
     try:
@@ -219,20 +227,25 @@ def append_history(dir_fd, record):
         # A second name (for example the scheduled history or latest.json) is never written.
         if history.st_nlink != 1:
             raise PublishError("history_has_other_links")
-        # Tail repair and the append run under an exclusive kernel lock on the history, released
-        # when the descriptor closes, so a concurrent run cannot cut off a record just written.
+        # One exclusive kernel lock covers tail repair, the append and the replacement of
+        # latest.json, so concurrent runs publish history and latest.json in the same order.
         _lock(fd)
-        history = os.fstat(fd)
-        # The publisher keeps the history private, also when an older scanner created it.
-        os.fchmod(fd, 0o600)
-        prefix = _repair_history_tail(fd, history.st_size)
-        data = prefix + record.encode() + b"\n"
-        # One append: a short write is a failed publication, never a continued write.
-        if os.write(fd, data) != len(data):
-            raise PublishError("short_write")
-        _fsync(fd)
-    finally:
+        return fd
+    except BaseException:
         os.close(fd)
+        raise
+
+
+def append_history(dir_fd, fd, record):
+    history = os.fstat(fd)
+    # The publisher keeps the history private, also when an older scanner created it.
+    os.fchmod(fd, 0o600)
+    prefix = _repair_history_tail(fd, history.st_size)
+    data = prefix + record.encode() + b"\n"
+    # One append: a short write is a failed publication, never a continued write.
+    if os.write(fd, data) != len(data):
+        raise PublishError("short_write")
+    _fsync(fd)
     _fsync(dir_fd)
 
 
@@ -272,23 +285,33 @@ def publish(output_dir, latest, history, scope_file=None, scheduled_dir=None):
             scope = os.stat(scope_file)
         except FileNotFoundError:
             raise PublishError("installation_scope_missing")
-    scheduled = None
-    if scheduled_dir is not None:
-        # The isolated canary first pins the scheduled directory, creating it 0700 when it is
-        # missing, so it has an identity. Every alias of it, including a dangling one that would
-        # otherwise create it, then resolves to that identity, and the walk refuses to enter it.
-        pinned = open_output_directory(os.path.abspath(scheduled_dir))
-        try:
-            scheduled = _identity(os.fstat(pinned))
-        finally:
-            os.close(pinned)
-    dir_fd = open_output_directory(output_dir, scheduled=scheduled)
+    isolated = scheduled_dir is not None
+    dir_fd = open_isolated_output(output_dir, scheduled_dir) if isolated else open_output_directory(output_dir)
     try:
         check_report_names(dir_fd, scope)
-        append_history(dir_fd, history)
-        replace_latest(dir_fd, latest)
+        if latest is None:
+            return
+        history_fd = open_history(dir_fd)
+        try:
+            append_history(dir_fd, history_fd, history)
+            replace_latest(dir_fd, latest)
+        finally:
+            os.close(history_fd)
     finally:
         os.close(dir_fd)
+
+
+def open_isolated_output(output_dir, scheduled_dir):
+    """Open an existing canary output that is not the scheduled directory or inside it.
+
+    Nothing is created. When the scheduled directory does not exist, no existing directory
+    can be it or lie inside it; when it exists, the walk refuses to enter it by identity.
+    """
+    try:
+        scheduled = _identity(os.stat(scheduled_dir))
+    except FileNotFoundError:
+        scheduled = None
+    return open_output_directory(output_dir, create=False, scheduled=scheduled)
 
 
 def main(argv=None, stdin=None):
@@ -296,8 +319,12 @@ def main(argv=None, stdin=None):
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--installation-scope")
     parser.add_argument("--scheduled-dir", help="refuse publishing into this directory (isolated mode)")
+    parser.add_argument("--check", action="store_true", help="only validate the output, read no stdin")
     args = parser.parse_args(argv)
     try:
+        if args.check:
+            publish(args.output_dir, None, None, args.installation_scope, args.scheduled_dir)
+            return 0
         payload = json.load(stdin if stdin is not None else sys.stdin)
         if (not isinstance(payload, dict) or not isinstance(payload.get("latest"), str)
                 or not isinstance(payload.get("history"), str) or "\n" in payload["history"]):

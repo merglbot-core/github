@@ -20,8 +20,11 @@ The ID and name above are synthetic test values. For a real canary, bind the
 approved organization and repository IDs to one installation grant. The caller
 must inject its short-lived installation token as `GH_TOKEN` and specify both
 `--installation-scope <file>` and `--output-dir <isolated-dir>`. The output
-directory must differ from the ordinary scheduled report location, including
-symlink aliases; existing symlinked report files are refused. No token
+directory must already exist (create it with `mkdir -m 700`), belong to the
+caller and differ from the ordinary scheduled report location; it may not be
+that location or lie inside it through any symlink alias. The canary creates no
+directory, and the publisher checks the output before the first GitHub request.
+Existing symlinked report files are refused. No token
 value belongs in the scope file or command arguments.
 
 Before scanning, the tool refuses a missing `GH_TOKEN`, queries the

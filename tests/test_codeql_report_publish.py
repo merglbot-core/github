@@ -294,20 +294,26 @@ class ReportPublishTest(unittest.TestCase):
                     publisher.publish(str(target), "{}\n", "{}", scheduled_dir=str(scheduled))
                 self.assertEqual(self.names(scheduled), [])
 
-    def test_canary_cannot_reach_a_missing_scheduled_directory_through_any_path(self):
+    def test_canary_creates_nothing_and_cannot_reach_a_missing_scheduled_directory(self):
         home = self.root / "home"
         home.mkdir(mode=0o700)
         scheduled = home / "scheduled"
         alias = self.root / "alias"
         alias.symlink_to(scheduled)
-        for target in (scheduled, scheduled / "out", alias, alias / "nested"):
+        for target in (scheduled, scheduled / "out", alias, alias / "nested", self.root / "fresh"):
             with self.subTest(target=str(target.relative_to(self.root))):
-                if scheduled.exists():
-                    scheduled.rmdir()
-                with self.assertRaisesRegex(publisher.PublishError, "output_must_be_isolated"):
+                with self.assertRaisesRegex(publisher.PublishError, "output_directory_missing"):
                     publisher.publish(str(target), "{}\n", "{}", scheduled_dir=str(scheduled))
-                # Only the empty pinned directory exists; no report reached it.
-                self.assertEqual(self.names(scheduled), [])
+                self.assertEqual(self.names(home), [])
+                self.assertFalse((self.root / "fresh").exists())
+
+    def test_check_mode_validates_without_publishing(self):
+        self.out.mkdir(mode=0o700)
+        scheduled = self.root / "scheduled"
+        code = publisher.main(["--check", "--output-dir", str(self.out), "--scheduled-dir", str(scheduled)],
+                              io.StringIO("not json"))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.names(), [])
 
     def test_concurrent_tail_repair_waits_for_the_history_lock(self):
         import fcntl
@@ -322,6 +328,34 @@ class ReportPublishTest(unittest.TestCase):
             self.assertEqual(history.read_bytes(), b'{"n":1}\n{"n":')
         self.publish(history='{"n":2}')
         self.assertEqual(history.read_bytes(), b'{"n":1}\n{"n":2}\n')
+
+    def test_history_stays_locked_until_latest_is_replaced(self):
+        import fcntl
+        self.out.mkdir(mode=0o700)
+        real_replace = publisher.replace_latest
+        seen = []
+
+        def replace(dir_fd, text):
+            with (self.out / "history.jsonl").open("rb") as other:
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    seen.append("unlocked")
+                except BlockingIOError:
+                    seen.append("locked")
+            return real_replace(dir_fd, text)
+        with mock.patch.object(publisher, "replace_latest", replace):
+            self.publish()
+        self.assertEqual(seen, ["locked"])
+
+    def test_directory_created_concurrently_is_reopened(self):
+        real_mkdir = os.mkdir
+
+        def racing(name, mode=0o777, *, dir_fd=None):
+            real_mkdir(name, mode, dir_fd=dir_fd)
+            raise FileExistsError(name)
+        with mock.patch.object(publisher.os, "mkdir", racing):
+            self.publish()
+        self.assertTrue((self.out / "latest.json").exists())
 
     def test_relative_symlink_with_parent_steps_is_followed(self):
         reports = self.root / "reports"

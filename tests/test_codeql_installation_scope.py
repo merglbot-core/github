@@ -201,6 +201,9 @@ else:
     def run_scanner(self, *, token=True, fixture_mode=None, org="merglbot-core", large_report=False,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, quiet=True, json_report=True, preload=None,
                     installation=True):
+        # The canary publishes only into an output directory that already exists.
+        if not self.output.is_symlink():
+            self.output.mkdir(mode=0o700, exist_ok=True)
         scope = json.loads(self.scope.read_text())
         scope["organization"] = org
         if fixture_mode in ("partial", "partial_conflict", "malformed_second"):
@@ -343,14 +346,34 @@ require('node:module').syncBuiltinESMExports();
         self.assertEqual(json.loads(result.stdout), json.loads((self.output / "latest.json").read_text()))
 
     def test_failed_publication_keeps_the_verdict_on_stdout_and_exits_incomplete(self):
-        self.output.mkdir()
-        os.chmod(self.output, 0o777)
+        # The output passes the startup check; the history is a FIFO, which publication refuses.
+        self.output.mkdir(mode=0o700)
+        os.mkfifo(self.output / "history.jsonl")
         result = self.run_scanner(fixture_mode="real_conflict")
         self.assertEqual(result.returncode, 1, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["status"], "CONFLICT")
         self.assertIn("report publication failed", report["errors"])
-        self.assertEqual(list(self.output.iterdir()), [])
+        self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["history.jsonl"])
+
+    def test_unsafe_output_is_refused_before_any_github_request(self):
+        scheduled = self.root / ".merglbot" / "codeql-conflict"
+        for name, prepare in (("writable", lambda: os.chmod(self.output, 0o777)),
+                              ("inside_scheduled", None)):
+            with self.subTest(case=name):
+                if name == "writable":
+                    self.output.mkdir(mode=0o700, exist_ok=True)
+                    prepare()
+                else:
+                    os.chmod(self.output, 0o700)
+                    self.output.rmdir()
+                    (scheduled / "nested").mkdir(mode=0o700, parents=True)
+                    self.output.symlink_to(scheduled / "nested")
+                if self.calls.exists():
+                    self.calls.unlink()
+                result = self.run_scanner()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.calls.exists() and self.calls.read_text().strip(), "gh was called")
 
     def test_publisher_never_receives_the_token(self):
         import shutil
@@ -394,8 +417,8 @@ exec "{real}" "$@"
         self.assertTrue((self.output / "latest.json").exists())
 
     def test_failed_publication_is_named_in_the_text_summary(self):
-        self.output.mkdir()
-        os.chmod(self.output, 0o777)
+        self.output.mkdir(mode=0o700)
+        os.mkfifo(self.output / "history.jsonl")
         result = self.run_scanner(json_report=False)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("codeql-conflict-scan OK", result.stdout)
