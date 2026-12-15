@@ -562,6 +562,18 @@ function assertPinned() {
   }
 }
 const pinnedPath = name => join(pinned.real, name);
+// Node has no openat, so a file is opened by path and then proven to be the pinned directory's
+// entry before anything is written to it: the pin still holds, the entry at that name is the
+// opened inode, and the inode has no other link (so it cannot also be, for example, the
+// scheduled history). A redirect between the check and the open therefore fails here.
+function assertOpenedInPinned(fd, name) {
+  const opened = fstatSync(fd);
+  assertPinned();
+  const entry = lstatSync(pinnedPath(name));
+  if (!opened.isFile() || opened.nlink !== 1 || entry.dev !== opened.dev || entry.ino !== opened.ino) {
+    throw new Error('opened_file_outside_pinned_directory');
+  }
+}
 // The history file is never followed through a symlink and has no other link.
 // A final line left incomplete by an interrupted run is terminated first, so this run's line
 // stays parseable on its own. The record is written by one append; a short write is a failed
@@ -574,6 +586,7 @@ function appendHistory(text) {
   try {
     const history = fstatSync(fd);
     if (!history.isFile()) throw new Error('history_not_regular_file');
+    assertOpenedInPinned(fd, 'history.jsonl');
     // A second name for the history (for example the scheduled history) is never written.
     if (history.nlink !== 1) throw new Error('history_has_other_links');
     try {
@@ -598,46 +611,20 @@ function appendHistory(text) {
   fsyncPinned();
 }
 
-const TEMPORARY = /^\.latest\.json\.([1-9][0-9]*)\.[0-9a-f]{16}\.tmp$/;
-function processAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // Only a confirmed missing process counts as dead.
-    return error.code !== 'ESRCH';
-  }
-}
-
-// A killed run cannot reach its cleanup. Remove only regular files with this run family's
-// temporary name whose writer process no longer exists; never the installation scope.
-function removeOrphanedTemporaries() {
-  const scope = scopeFile ? statSync(scopeFile) : null;
-  for (const name of readdirSync(pinned.real)) {
-    const match = TEMPORARY.exec(name);
-    if (!match || Number(match[1]) === process.pid || processAlive(Number(match[1]))) continue;
-    const path = pinnedPath(name);
-    try {
-      const entry = lstatSync(path);
-      if (!entry.isFile() || (scope && entry.dev === scope.dev && entry.ino === scope.ino)) continue;
-      assertPinned();
-      unlinkSync(path);
-    } catch (error) {
-      // A concurrent run already removed it.
-      if (error.code !== 'ENOENT') throw error;
-    }
-  }
-}
-
 // The temporary name is unique and created exclusively, so it can never be an existing
-// file (for example the installation scope); only that file is removed on failure.
+// file (for example the installation scope); only that file is removed on failure. The rename
+// and the failure cleanup name that random entry inside the pinned directory, so after a
+// redirect they find no such entry and fail instead of touching another directory. A
+// temporary left by a killed run stays as a hidden file; nothing removes files by pattern.
 function replaceAtomically(path, text) {
-  const temporary = join(dirname(path), `.${basename(path)}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
+  const name = `.${basename(path)}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+  const temporary = join(dirname(path), name);
   assertPinned();
   const fd = openSync(temporary, 'wx', 0o600);
   let pending = true;
   try {
     try {
+      assertOpenedInPinned(fd, name);
       writeAll(fd, text);
       fsyncSync(fd);
     } finally {
@@ -665,7 +652,6 @@ function publishReport() {
     ensureOutputDirectory();
     pinOutputDirectory();
     validateOutputIsolation(pinned.real);
-    removeOrphanedTemporaries();
     appendHistory(JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
     replaceAtomically(pinnedPath('latest.json'), JSON.stringify(report, null, 2) + '\n');
   } catch {

@@ -508,36 +508,54 @@ fs.writeSync = function(fd, bytes, offset, length, position) {
         self.assertEqual(scheduled.read_text(), "sentinel\n")
         self.assertFalse((self.output / "latest.json").exists())
 
-    def test_output_redirected_after_pinning_is_not_written(self):
-        scheduled = self.root / ".merglbot" / "codeql-conflict"
-        scheduled.mkdir(parents=True)
-        (scheduled / "latest.json").write_text("sentinel")
-        (scheduled / "history.jsonl").write_text("sentinel\n")
-        # An orphaned temporary of a dead writer in the scheduled directory must survive too.
-        (scheduled / ".latest.json.999999.0123456789abcdef.tmp").write_text("partial")
-        before = {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in scheduled.iterdir()}
-        self.output.mkdir(mode=0o700)
-        moved = self.root / "moved-output"
-        preload = self._fs_failure_preload("redirect-during-lock", """
-const readdir = fs.readdirSync;
+    def test_output_redirected_around_an_open_is_not_written(self):
+        # The redirect happens right before the open and is undone right after it, so every
+        # path-based check before and after the open sees the pinned directory again.
+        for target in ("history.jsonl", ".tmp"):
+            with self.subTest(target=target):
+                scheduled = self.root / ".merglbot" / "codeql-conflict"
+                scheduled.mkdir(parents=True, exist_ok=True)
+                for entry in scheduled.iterdir():
+                    entry.unlink()
+                (scheduled / "latest.json").write_text("sentinel")
+                (scheduled / "history.jsonl").write_text("sentinel\n")
+                before = {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in scheduled.iterdir()}
+                if self.output.exists():
+                    for entry in self.output.iterdir():
+                        entry.unlink()
+                else:
+                    self.output.mkdir(mode=0o700)
+                (self.output / "history.jsonl").write_text("")
+                moved = self.root / "moved-output"
+                preload = self._fs_failure_preload("redirect-around-open", """
+const open = fs.openSync;
 let redirected = false;
-fs.readdirSync = function() {
-  // Runs after the output directory is pinned and before any report write.
-  if (!redirected) {
+fs.openSync = function(path) {
+  if (!redirected && String(path).endsWith(TARGET)) {
     redirected = true;
     fs.renameSync(OUTPUT, MOVED);
     fs.symlinkSync(SCHEDULED, OUTPUT);
+    const tail = String(path).slice(String(path).lastIndexOf('/') + 1);
+    let fd;
+    try {
+      fd = open.call(this, SCHEDULED + '/' + tail, ...Array.prototype.slice.call(arguments, 1));
+    } finally {
+      fs.unlinkSync(OUTPUT);
+      fs.renameSync(MOVED, OUTPUT);
+    }
+    return fd;
   }
-  return readdir.apply(this, arguments);
-};""".replace("OUTPUT", json.dumps(str(self.output))).replace("MOVED", json.dumps(str(moved)))
-       .replace("SCHEDULED", json.dumps(str(scheduled))))
-        result = self.run_scanner(preload=preload)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
-        self.assertEqual((scheduled / "latest.json").read_text(), "sentinel")
-        self.assertEqual((scheduled / "history.jsonl").read_text(), "sentinel\n")
-        self.assertEqual({p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in scheduled.iterdir()}, before)
-        self.assertEqual(sorted(p.name for p in moved.iterdir()), [])
+  return open.apply(this, arguments);
+};""".replace("TARGET", json.dumps(target)).replace("OUTPUT", json.dumps(str(self.output)))
+               .replace("MOVED", json.dumps(str(moved))).replace("SCHEDULED", json.dumps(str(scheduled))))
+                result = self.run_scanner(preload=preload)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
+                after = {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in scheduled.iterdir()
+                         if not p.name.endswith(".tmp")}
+                self.assertEqual(after, before)
+                self.assertEqual([p for p in scheduled.iterdir() if p.name.endswith(".tmp")
+                                  and p.stat().st_size], [])
 
     def test_output_directory_writable_by_others_is_refused(self):
         self.output.mkdir(mode=0o700)
@@ -574,19 +592,6 @@ fs.readdirSync = function() {
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
         self.assertEqual(list(shared.iterdir()), [])
-
-    def test_orphaned_temporary_of_a_dead_writer_is_removed(self):
-        self.output.mkdir(mode=0o700)
-        dead = self.output / ".latest.json.999999.0123456789abcdef.tmp"
-        live = self.output / f".latest.json.{os.getpid()}.0123456789abcdef.tmp"
-        unrelated = self.output / ".latest.json.pending"
-        for path in (dead, live, unrelated):
-            path.write_text("partial")
-        result = self.run_scanner()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(dead.exists())
-        self.assertTrue(live.exists())
-        self.assertTrue(unrelated.exists())
 
     def test_exact_installation_scope_scans_without_user_or_org_discovery(self):
         result = self.run_scanner()
