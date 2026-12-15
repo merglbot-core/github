@@ -253,7 +253,7 @@ else:
             self.assertEqual(json.loads(reader.read())["status"], "OK")
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(json.loads((self.output / "latest.json").read_text())["status"], "CONFLICT")
-        # The new report is always private, whatever mode the old one had.
+        # The new report has mode 0600, whatever mode the old one had.
         self.assertEqual(stat.S_IMODE((self.output / "latest.json").stat().st_mode), 0o600)
         self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["history.jsonl", "latest.json"])
         self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 2)
@@ -297,7 +297,7 @@ require('node:module').syncBuiltinESMExports();
         self.assertEqual((self.output / "latest.json").read_text(), previous)
         self.assertEqual([p.name for p in self.output.iterdir() if p.name.endswith(".tmp")], [])
 
-    def test_report_is_private_under_any_umask(self):
+    def test_report_mode_is_0600_under_any_umask(self):
         self.output.mkdir()
         # The temporary report is created under a umask that removes the owner's write bit
         # (applied around that one call, so the gh fixtures keep working).
@@ -319,14 +319,24 @@ require('node:module').syncBuiltinESMExports();
         self.assertEqual(self.run_scanner(preload=preload).returncode, 0)
 
     def test_publication_runs_no_helper_process(self):
+        # From the creation of the temporary report on, every process-starting API is refused.
         preload = self.root / "no-helper.cjs"
         preload.write_text("""
+const fs = require('node:fs');
 const cp = require('node:child_process');
-const run = cp.execFileSync;
-cp.execFileSync = function(file, ...rest) {
-  if (file !== 'gh' && !String(file).endsWith('/gh') && file !== 'ruby') throw new Error('helper-called:' + file);
-  return run.call(this, file, ...rest);
+let publishing = false;
+const open = fs.openSync;
+fs.openSync = function(path, ...rest) {
+  if (String(path).endsWith('.tmp')) publishing = true;
+  return open.call(this, path, ...rest);
 };
+for (const name of ['execFileSync', 'execSync', 'spawnSync', 'execFile', 'exec', 'spawn', 'fork']) {
+  const real = cp[name];
+  cp[name] = function(...args) {
+    if (publishing) throw new Error('helper-called:' + name);
+    return real.apply(this, args);
+  };
+}
 require('node:module').syncBuiltinESMExports();
 """)
         result = self.run_scanner(preload=preload)
