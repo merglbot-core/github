@@ -240,6 +240,40 @@ else:
         self.assertEqual(json.loads(result.stdout), expected)
         self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 1)
 
+    def test_latest_is_replaced_without_leftover_temporary_files(self):
+        for _ in range(2):
+            result = self.run_scanner()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads((self.output / "latest.json").read_text())["status"], "OK")
+        self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["history.jsonl", "latest.json"])
+        self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 2)
+
+    def test_failed_replacement_keeps_the_previous_latest(self):
+        for failing in ("renameSync", "fsyncSync"):
+            with self.subTest(failing=failing):
+                self.output.mkdir(exist_ok=True)
+                previous = '{"status": "PREVIOUS"}\n'
+                (self.output / "latest.json").write_text(previous)
+                preload = self.root / "fail-replace.cjs"
+                preload.write_text("""
+const fs = require('node:fs');
+const real = fs.FAILING;
+fs.FAILING = function(...args) {
+  const target = typeof args[0] === 'number' ? '' : String(args[1] ?? args[0]);
+  if (FAILING_IS_RENAME ? target.endsWith('latest.json') : typeof args[0] === 'number') {
+    const error = new Error('injected');
+    error.code = 'EIO';
+    throw error;
+  }
+  return real.apply(this, args);
+};
+require('node:module').syncBuiltinESMExports();
+""".replace("FAILING_IS_RENAME", "true" if failing == "renameSync" else "false").replace("FAILING", failing))
+                result = self.run_scanner(preload=preload)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((self.output / "latest.json").read_text(), previous)
+                self.assertEqual([p.name for p in self.output.iterdir() if p.name.endswith(".tmp")], [])
+
     def test_regular_stdout_file_retries_short_writes_and_fails_on_no_progress(self):
         for blocked in (False, True):
             with self.subTest(blocked=blocked):

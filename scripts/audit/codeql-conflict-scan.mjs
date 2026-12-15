@@ -22,7 +22,9 @@
 
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync,
-  mkdtempSync, chmodSync, rmSync, existsSync, lstatSync, realpathSync, fstatSync, writeSync } from 'node:fs';
+  mkdtempSync, chmodSync, rmSync, existsSync, lstatSync, realpathSync, fstatSync, writeSync,
+  openSync, closeSync, fsyncSync, renameSync, unlinkSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve, dirname, basename } from 'node:path';
 
@@ -461,11 +463,42 @@ function collect() {
     : report.conflicts.length ? 2 : 0;
 }
 
+// Replace latest.json atomically: a reader sees the complete old or the complete new report,
+// never a partly written one. The temporary file sits in the same directory, is created
+// exclusively and synced before the rename; the directory is synced after it. On macOS Node's
+// fsync uses F_FULLFSYNC. A failure leaves the previous latest.json and removes the temporary.
+// Path redirection and canary isolation are unchanged from before (tracked in #1133).
+function replaceLatest(text) {
+  const temp = join(OUT_DIR, `.latest.json.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
+  let renamed = false;
+  try {
+    const fd = openSync(temp, 'wx', 0o600);
+    try {
+      writeFileSync(fd, text);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, LATEST);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try { unlinkSync(temp); } catch { /* nothing to remove */ }
+    }
+  }
+  const dir = openSync(OUT_DIR, 'r');
+  try {
+    fsyncSync(dir);
+  } finally {
+    closeSync(dir);
+  }
+}
+
 function publishReport() {
   report.finished_at = new Date().toISOString();
   validateOutputIsolation();
   mkdirSync(OUT_DIR, { recursive: true });
-  writeFileSync(LATEST, JSON.stringify(report, null, 2) + '\n');
+  replaceLatest(JSON.stringify(report, null, 2) + '\n');
   appendFileSync(HISTORY, JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
   return wantJson ? JSON.stringify(report) + '\n'
     : `codeql-conflict-scan ${report.status}: swept ${report.repos_swept}/${report.repos_active} active repos in ${Object.keys(report.orgs).length} orgs; default-setup=${report.default_setup_configured} advanced=${report.advanced_workflow} conflicts=${report.conflicts.length} unswept=${report.unswept.length} unreadable=${report.unreadable.length}\n`;
