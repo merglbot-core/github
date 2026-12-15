@@ -9,7 +9,8 @@ move any of them into another directory. Only the identity checks of the install
 of the scheduled directory stat a path.
 
 Threat model: one writer per output directory (the launchd job runs one instance; the
-installation canary uses a separate isolated directory). The output directory is owned by this
+installation canary uses a separate isolated directory); concurrent
+history updates are still serialized by a kernel lock. The output directory is owned by this
 user and not writable by others. Every ancestor, and the directory holding any symlink on the
 path, is owned by this user or root and writable by others only when sticky.
 
@@ -24,11 +25,13 @@ Exit 0 when the report is durable; otherwise exit 1 with one error code on stder
 
 import argparse
 import errno
+import fcntl
 import json
 import os
 import secrets
 import stat
 import sys
+import time
 
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 MAX_SYMLINKS = 40
@@ -62,15 +65,14 @@ def _identity(st):
     return (st.st_dev, st.st_ino)
 
 
-def open_output_directory(path, forbidden=None):
+def open_output_directory(path, scheduled=None):
     """Walk the absolute path component by component and return a descriptor of the output.
 
     The walk keeps a stack of checked directory descriptors, so ".." in a symlink target steps
     back to an already checked directory. Missing components are created 0700 under their
     checked parent. A symlink component is followed only when it is owned by this user or root
-    and lies in a checked directory. `forbidden(fd, name)` is asked before every component is
-    entered or created and refuses the walk (used to keep the canary out of the scheduled
-    directory, also before that directory or a report name inside it exists).
+    and lies in a checked directory. `scheduled` is the identity of the (pinned, existing)
+    scheduled directory; the walk refuses to enter it, so nothing inside it is reached.
     """
     if not os.path.isabs(path):
         raise PublishError("output_path_not_absolute")
@@ -88,8 +90,6 @@ def open_output_directory(path, forbidden=None):
                 if len(stack) > 1:
                     os.close(stack.pop())
                 continue
-            if forbidden is not None:
-                forbidden(fd, name)
             try:
                 child = os.open(name, DIR_FLAGS, dir_fd=fd)
             except FileNotFoundError:
@@ -113,6 +113,8 @@ def open_output_directory(path, forbidden=None):
                 continue
             stack.append(child)
             st = os.fstat(child)
+            if scheduled is not None and _identity(st) == scheduled:
+                raise PublishError("output_must_be_isolated")
             if pending:
                 _check_ancestor(st)
             else:
@@ -121,8 +123,8 @@ def open_output_directory(path, forbidden=None):
         try:
             # A final symlink may end on a directory checked only as an ancestor (for example "/").
             _check_output(os.fstat(fd))
-            if forbidden is not None:
-                forbidden(fd, None)
+            if scheduled is not None and _identity(os.fstat(fd)) == scheduled:
+                raise PublishError("output_must_be_isolated")
         except BaseException:
             os.close(fd)
             raise
@@ -130,28 +132,6 @@ def open_output_directory(path, forbidden=None):
     finally:
         for fd in stack:
             os.close(fd)
-
-
-def _isolation_guard(scheduled_dir):
-    """Refuse entering, creating or ending in the scheduled directory or a name under it."""
-    scheduled_dir = os.path.abspath(scheduled_dir)
-    try:
-        scheduled = _identity(os.stat(scheduled_dir))
-    except FileNotFoundError:
-        scheduled = None
-    try:
-        parent = _identity(os.stat(os.path.dirname(scheduled_dir)))
-    except FileNotFoundError:
-        parent = None
-    base = os.path.basename(scheduled_dir).casefold()
-
-    def forbidden(fd, name):
-        here = _identity(os.fstat(fd))
-        if scheduled is not None and here == scheduled:
-            raise PublishError("output_must_be_isolated")
-        if name is not None and parent is not None and here == parent and name.casefold() == base:
-            raise PublishError("output_must_be_isolated")
-    return forbidden
 
 
 def _entry(dir_fd, name):
@@ -217,6 +197,18 @@ def _repair_history_tail(fd, size):
         return b""
 
 
+def _lock(fd, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() > deadline:
+                raise PublishError("history_locked")
+            time.sleep(0.05)
+
+
 def append_history(dir_fd, record):
     flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
     fd = os.open("history.jsonl", flags, 0o600, dir_fd=dir_fd)
@@ -227,6 +219,10 @@ def append_history(dir_fd, record):
         # A second name (for example the scheduled history or latest.json) is never written.
         if history.st_nlink != 1:
             raise PublishError("history_has_other_links")
+        # Tail repair and the append run under an exclusive kernel lock on the history, released
+        # when the descriptor closes, so a concurrent run cannot cut off a record just written.
+        _lock(fd)
+        history = os.fstat(fd)
         # The publisher keeps the history private, also when an older scanner created it.
         os.fchmod(fd, 0o600)
         prefix = _repair_history_tail(fd, history.st_size)
@@ -276,8 +272,17 @@ def publish(output_dir, latest, history, scope_file=None, scheduled_dir=None):
             scope = os.stat(scope_file)
         except FileNotFoundError:
             raise PublishError("installation_scope_missing")
-    forbidden = _isolation_guard(scheduled_dir) if scheduled_dir is not None else None
-    dir_fd = open_output_directory(output_dir, forbidden)
+    scheduled = None
+    if scheduled_dir is not None:
+        # The isolated canary first pins the scheduled directory, creating it 0700 when it is
+        # missing, so it has an identity. Every alias of it, including a dangling one that would
+        # otherwise create it, then resolves to that identity, and the walk refuses to enter it.
+        pinned = open_output_directory(os.path.abspath(scheduled_dir))
+        try:
+            scheduled = _identity(os.fstat(pinned))
+        finally:
+            os.close(pinned)
+    dir_fd = open_output_directory(output_dir, scheduled=scheduled)
     try:
         check_report_names(dir_fd, scope)
         append_history(dir_fd, history)

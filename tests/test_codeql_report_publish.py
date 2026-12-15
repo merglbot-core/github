@@ -294,14 +294,34 @@ class ReportPublishTest(unittest.TestCase):
                     publisher.publish(str(target), "{}\n", "{}", scheduled_dir=str(scheduled))
                 self.assertEqual(self.names(scheduled), [])
 
-    def test_canary_cannot_create_the_missing_scheduled_directory(self):
-        scheduled = self.root / "scheduled"
-        for target in (scheduled, self.root / "SCHEDULED" / "out"):
-            with self.subTest(target=target.name):
+    def test_canary_cannot_reach_a_missing_scheduled_directory_through_any_path(self):
+        home = self.root / "home"
+        home.mkdir(mode=0o700)
+        scheduled = home / "scheduled"
+        alias = self.root / "alias"
+        alias.symlink_to(scheduled)
+        for target in (scheduled, scheduled / "out", alias, alias / "nested"):
+            with self.subTest(target=str(target.relative_to(self.root))):
+                if scheduled.exists():
+                    scheduled.rmdir()
                 with self.assertRaisesRegex(publisher.PublishError, "output_must_be_isolated"):
                     publisher.publish(str(target), "{}\n", "{}", scheduled_dir=str(scheduled))
-                self.assertFalse(scheduled.exists())
-                self.assertFalse((self.root / "SCHEDULED").exists())
+                # Only the empty pinned directory exists; no report reached it.
+                self.assertEqual(self.names(scheduled), [])
+
+    def test_concurrent_tail_repair_waits_for_the_history_lock(self):
+        import fcntl
+        self.out.mkdir(mode=0o700)
+        history = self.out / "history.jsonl"
+        history.write_bytes(b'{"n":1}\n{"n":')
+        with history.open("rb") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            with mock.patch.object(publisher.time, "monotonic", side_effect=[0.0, 10.0]):
+                with self.assertRaisesRegex(publisher.PublishError, "history_locked"):
+                    self.publish()
+            self.assertEqual(history.read_bytes(), b'{"n":1}\n{"n":')
+        self.publish(history='{"n":2}')
+        self.assertEqual(history.read_bytes(), b'{"n":1}\n{"n":2}\n')
 
     def test_relative_symlink_with_parent_steps_is_followed(self):
         reports = self.root / "reports"
