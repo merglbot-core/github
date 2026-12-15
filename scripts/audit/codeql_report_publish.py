@@ -233,22 +233,14 @@ def replace_latest(dir_fd, text):
 def publish(output_dir, latest, history, scope_file=None, scheduled_dir=None):
     scope = None
     if scope_file:
+        # An unavailable scope already makes the scan an ERROR run. Publication is refused before
+        # anything is created, so no path that the scope may later occupy is ever written.
         try:
             scope = os.stat(scope_file)
         except FileNotFoundError:
-            # The scanner already reports an unavailable scope. A missing scope still must not
-            # name a report file, or publication would create the scope path.
-            scope = None
+            raise PublishError("installation_scope_missing")
     dir_fd = open_output_directory(output_dir)
     try:
-        if scope_file and scope is None and os.path.basename(scope_file) in ("latest.json", "history.jsonl"):
-            try:
-                parent = os.stat(os.path.dirname(os.path.abspath(scope_file)))
-            except FileNotFoundError:
-                parent = None
-            pinned = os.fstat(dir_fd)
-            if parent is not None and (parent.st_dev, parent.st_ino) == (pinned.st_dev, pinned.st_ino):
-                raise PublishError("output_aliases_installation_scope")
         if scheduled_dir is not None:
             pinned = os.fstat(dir_fd)
             try:
