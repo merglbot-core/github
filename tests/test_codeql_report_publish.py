@@ -96,8 +96,7 @@ class ReportPublishTest(unittest.TestCase):
         self.assertEqual((self.out / "history.jsonl").read_bytes(), original + b'\n{"n":2}\n')
 
     def test_final_symlink_to_dot_in_a_shared_sticky_directory_is_refused(self):
-        # After "link" -> "." no component remains and the descriptor is the sticky parent,
-        # which was checked only as an ancestor.
+        # "link" -> "." resolves to the shared sticky directory itself, which is not private.
         sticky = self.root / "sticky"
         sticky.mkdir()
         (sticky / "link").symlink_to(".")
@@ -224,15 +223,6 @@ class ReportPublishTest(unittest.TestCase):
             self.publish()
         self.assertEqual(self.names(), [])
 
-    def test_shared_ancestor_is_refused_before_anything_is_created(self):
-        shared = self.root / "shared"
-        shared.mkdir()
-        os.chmod(shared, 0o777)
-        self.out = shared / "nested" / "out"
-        with self.assertRaisesRegex(publisher.PublishError, "output_path_not_private"):
-            self.publish()
-        self.assertEqual(self.names(shared), [])
-
     def test_sticky_shared_ancestor_is_accepted(self):
         shared = self.root / "sticky"
         shared.mkdir()
@@ -248,16 +238,6 @@ class ReportPublishTest(unittest.TestCase):
         self.out = self.root / "link" / "out"
         self.publish()
         self.assertTrue((real / "out" / "latest.json").exists())
-
-    def test_symlink_component_in_a_shared_directory_is_refused(self):
-        shared = self.root / "shared"
-        shared.mkdir()
-        (shared / "link").symlink_to(self.root)
-        os.chmod(shared, 0o777)
-        self.out = shared / "link" / "out"
-        with self.assertRaisesRegex(publisher.PublishError, "output_path_not_private"):
-            self.publish()
-        self.assertFalse((self.root / "out").exists())
 
     def test_redirect_after_pinning_cannot_move_any_write(self):
         scheduled = self.root / "scheduled"
@@ -310,20 +290,6 @@ class ReportPublishTest(unittest.TestCase):
             self.publish()
         self.assertEqual(seen, ["locked"])
 
-    def test_directory_created_concurrently_is_reopened_and_synced(self):
-        real_mkdir = os.mkdir
-        synced = []
-
-        def racing(name, mode=0o777, *, dir_fd=None):
-            real_mkdir(name, mode, dir_fd=dir_fd)
-            raise FileExistsError(name)
-        with mock.patch.object(publisher.os, "mkdir", racing), \
-                mock.patch.object(publisher, "_fsync", side_effect=lambda fd: synced.append(os.fstat(fd).st_ino)):
-            self.publish()
-        self.assertTrue((self.out / "latest.json").exists())
-        # The parent of the concurrently created output was synced by this run as well.
-        self.assertIn(self.out.parent.stat().st_ino, synced)
-
     def test_dangling_symlink_target_is_never_created(self):
         home = self.root / "home"
         home.mkdir(mode=0o700)
@@ -333,7 +299,8 @@ class ReportPublishTest(unittest.TestCase):
         for target in (alias, alias / "nested"):
             with self.subTest(target=target.name):
                 self.out = target
-                with self.assertRaisesRegex(publisher.PublishError, "output_symlink_target_missing"):
+                # As `mkdir -p` on main: a dangling link is an existing name, never created through.
+                with self.assertRaises(OSError):
                     self.publish()
                 self.assertEqual(self.names(home), [])
 

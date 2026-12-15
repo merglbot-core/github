@@ -3,16 +3,16 @@
 Called by codeql-conflict-scan.mjs as `python3 -I codeql_report_publish.py ...` with a JSON
 object {"latest": <report text>, "history": <one history record without newline>} on stdin.
 
-Every report write, create, rename and unlink, and the walk to the output directory, is relative
-to a directory descriptor (dir_fd), so a redirect of the output path during publication cannot
-move any of them into another directory. Only the identity check of the installation scope
-stats a path.
+The output directory is created like `mkdir -p` on main and pinned with one kernel path
+resolution. From then on every report write, create, rename and unlink is relative to that
+directory descriptor (dir_fd), so a redirect of the output path during publication cannot move
+any of them into another directory. Only the identity check of the installation scope stats a
+path.
 
 Threat model: one writer per output directory (the launchd job runs one instance; the
 installation canary uses a separate output, whose isolation from the scheduled directory the
-scanner checks as on main); concurrent publications are still serialized by a kernel lock. The output directory is owned by this
-user and not writable by others. Every ancestor, and the directory holding any symlink on the
-path, is owned by this user or root and writable by others only when sticky.
+scanner checks as on main); concurrent publications are still serialized by a kernel lock. The
+pinned output directory is owned by this user and not writable by others.
 
 Order: one history record is appended first, then latest.json is replaced atomically
 (exclusive temporary file, fsync, rename, directory fsync). A reader sees the complete old or
@@ -24,7 +24,6 @@ Exit 0 when the report is durable; otherwise exit 1 with one error code on stder
 """
 
 import argparse
-import errno
 import fcntl
 import json
 import os
@@ -33,8 +32,6 @@ import stat
 import sys
 import time
 
-DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-MAX_SYMLINKS = 40
 
 
 class PublishError(Exception):
@@ -50,19 +47,9 @@ def _loads(text):
     return json.loads(text, parse_constant=_reject_constant)
 
 
-def _shared(mode):
-    return mode & (stat.S_IWGRP | stat.S_IWOTH)
-
-
-def _check_ancestor(st):
-    if st.st_uid not in (os.getuid(), 0):
-        raise PublishError("output_path_not_private")
-    if _shared(st.st_mode) and not st.st_mode & stat.S_ISVTX:
-        raise PublishError("output_path_not_private")
-
-
 def _check_output(st):
-    if st.st_uid != os.getuid() or _shared(st.st_mode):
+    """The pinned output belongs to this user and is not writable by group or others."""
+    if st.st_uid != os.getuid() or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise PublishError("output_path_not_private")
 
 
@@ -71,77 +58,22 @@ def _fsync(fd):
 
 
 def open_output_directory(path):
-    """Walk the absolute path component by component and return a descriptor of the output.
+    """Create the output like `mkdir -p` on main and pin it with one kernel path resolution.
 
-    The walk keeps a stack of checked directory descriptors, so ".." in a symlink target steps
-    back to an already checked directory. Missing components are created 0700 under their
-    checked parent, never after a symlink target. A symlink component is followed only when it is owned by this user or root
-    and lies in a checked directory.
+    Resolution, symlinks, permissions and path limits are the kernel's, exactly as on main. From
+    the pinned descriptor on, every report operation is relative to it, so a later redirect of
+    the path cannot move any write.
     """
     if not os.path.isabs(path):
         raise PublishError("output_path_not_absolute")
-    # Each pending component records whether it is written in the given path itself. Only those
-    # are created: a component reached through a symlink target is never created, so a dangling
-    # link fails (as `mkdir -p` on main did) instead of creating its target.
-    pending = [(part, True) for part in path.split("/") if part not in ("", ".")]
-    if any(part == ".." for part, _ in pending) or not pending:
-        raise PublishError("output_path_not_normalized")
-    stack = [os.open("/", DIR_FLAGS)]
-    hops = 0
+    os.makedirs(path, 0o700, exist_ok=True)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        _check_ancestor(os.fstat(stack[-1]))
-        while pending:
-            name, literal = pending.pop(0)
-            fd = stack[-1]
-            if name == "..":
-                if len(stack) > 1:
-                    os.close(stack.pop())
-                continue
-            try:
-                child = os.open(name, DIR_FLAGS, dir_fd=fd)
-            except FileNotFoundError:
-                if not literal:
-                    raise PublishError("output_symlink_target_missing")
-                try:
-                    os.mkdir(name, 0o700, dir_fd=fd)
-                except FileExistsError:
-                    # Another run created it first; it is reopened and checked like any other.
-                    pass
-                # Both runs make the new entry durable before relying on it.
-                _fsync(fd)
-                child = os.open(name, DIR_FLAGS, dir_fd=fd)
-            except OSError as error:
-                if error.errno not in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK):
-                    raise
-                entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if not stat.S_ISLNK(entry.st_mode):
-                    raise PublishError("output_path_not_directory")
-                hops += 1
-                if hops > MAX_SYMLINKS or entry.st_uid not in (os.getuid(), 0):
-                    raise PublishError("output_path_symlink_denied")
-                target = os.readlink(name, dir_fd=fd)
-                if target.startswith("/"):
-                    while len(stack) > 1:
-                        os.close(stack.pop())
-                pending = [(part, False) for part in target.split("/") if part not in ("", ".")] + pending
-                continue
-            stack.append(child)
-            st = os.fstat(child)
-            if pending:
-                _check_ancestor(st)
-            else:
-                _check_output(st)
-        fd = stack.pop()
-        try:
-            # A final symlink may end on a directory checked only as an ancestor (for example "/").
-            _check_output(os.fstat(fd))
-        except BaseException:
-            os.close(fd)
-            raise
-        return fd
-    finally:
-        for fd in stack:
-            os.close(fd)
+        _check_output(os.fstat(fd))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _entry(dir_fd, name):

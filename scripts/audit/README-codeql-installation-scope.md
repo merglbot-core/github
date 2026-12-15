@@ -39,9 +39,8 @@ and verify it before replacing the scheduled script, for example with
 `python3 -I codeql_report_publish.py --help`. Without it a scan completes but
 reports `report publication failed` and exits 1. The publisher writes the
 history record first and then replaces `latest.json` atomically, with every
-write relative to a pinned directory descriptor. The output directory must be
-owned by the scanning user and not writable by others, and its ancestors must be
-owned by that user or root and shared only when sticky. The
+write relative to the output directory pinned once by the kernel. The output
+directory must be owned by the scanning user and not writable by others. The
 probe parses YAML structure without executing it. Scheduled mode follows
 reusable calls and treats unreadable or unresolved calls as unswept. In
 installation mode with default setup enabled, an active reusable call from a
