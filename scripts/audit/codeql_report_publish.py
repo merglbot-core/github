@@ -75,20 +75,23 @@ def open_output_directory(path):
 
     The walk keeps a stack of checked directory descriptors, so ".." in a symlink target steps
     back to an already checked directory. Missing components are created 0700 under their
-    checked parent. A symlink component is followed only when it is owned by this user or root
+    checked parent, never after a symlink target. A symlink component is followed only when it is owned by this user or root
     and lies in a checked directory.
     """
     if not os.path.isabs(path):
         raise PublishError("output_path_not_absolute")
-    pending = [part for part in path.split("/") if part not in ("", ".")]
-    if ".." in pending or not pending:
+    # Each pending component records whether it is written in the given path itself. Only those
+    # are created: a component reached through a symlink target is never created, so a dangling
+    # link fails (as `mkdir -p` on main did) instead of creating its target.
+    pending = [(part, True) for part in path.split("/") if part not in ("", ".")]
+    if any(part == ".." for part, _ in pending) or not pending:
         raise PublishError("output_path_not_normalized")
     stack = [os.open("/", DIR_FLAGS)]
     hops = 0
     try:
         _check_ancestor(os.fstat(stack[-1]))
         while pending:
-            name = pending.pop(0)
+            name, literal = pending.pop(0)
             fd = stack[-1]
             if name == "..":
                 if len(stack) > 1:
@@ -97,6 +100,8 @@ def open_output_directory(path):
             try:
                 child = os.open(name, DIR_FLAGS, dir_fd=fd)
             except FileNotFoundError:
+                if not literal:
+                    raise PublishError("output_symlink_target_missing")
                 try:
                     os.mkdir(name, 0o700, dir_fd=fd)
                 except FileExistsError:
@@ -118,7 +123,7 @@ def open_output_directory(path):
                 if target.startswith("/"):
                     while len(stack) > 1:
                         os.close(stack.pop())
-                pending = [part for part in target.split("/") if part not in ("", ".")] + pending
+                pending = [(part, False) for part in target.split("/") if part not in ("", ".")] + pending
                 continue
             stack.append(child)
             st = os.fstat(child)

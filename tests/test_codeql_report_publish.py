@@ -243,6 +243,7 @@ class ReportPublishTest(unittest.TestCase):
 
     def test_private_symlink_component_is_followed(self):
         real = self.root / "real"
+        real.mkdir(mode=0o700)
         (self.root / "link").symlink_to(real)
         self.out = self.root / "link" / "out"
         self.publish()
@@ -323,8 +324,30 @@ class ReportPublishTest(unittest.TestCase):
         # The parent of the concurrently created output was synced by this run as well.
         self.assertIn(self.out.parent.stat().st_ino, synced)
 
+    def test_dangling_symlink_target_is_never_created(self):
+        home = self.root / "home"
+        home.mkdir(mode=0o700)
+        scheduled = home / "scheduled"
+        alias = self.root / "alias"
+        alias.symlink_to(scheduled)
+        for target in (alias, alias / "nested"):
+            with self.subTest(target=target.name):
+                self.out = target
+                with self.assertRaisesRegex(publisher.PublishError, "output_symlink_target_missing"):
+                    self.publish()
+                self.assertEqual(self.names(home), [])
+
+    def test_literal_components_after_a_symlink_are_created(self):
+        real = self.root / "real"
+        real.mkdir(mode=0o700)
+        (self.root / "link").symlink_to(real)
+        self.out = self.root / "link" / "new" / "out"
+        self.publish()
+        self.assertTrue((real / "new" / "out" / "latest.json").exists())
+
     def test_relative_symlink_with_parent_steps_is_followed(self):
         reports = self.root / "reports"
+        reports.mkdir(mode=0o700)
         sub = self.root / "sub"
         sub.mkdir(mode=0o700)
         (sub / "link").symlink_to("../reports")
