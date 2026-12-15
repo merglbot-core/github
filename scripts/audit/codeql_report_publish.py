@@ -139,6 +139,19 @@ def check_report_names(dir_fd, scope):
 BLOCK = 1 << 16
 
 
+def _pread_exact(fd, length, offset):
+    """Read exactly `length` bytes; a short read fails rather than truncating history."""
+    chunks = []
+    while length:
+        chunk = os.pread(fd, length, offset)
+        if not chunk:
+            raise PublishError("history_short_read")
+        chunks.append(chunk)
+        length -= len(chunk)
+        offset += len(chunk)
+    return b"".join(chunks)
+
+
 def _repair_history_tail(fd, size):
     """Return the prefix this record needs after an interrupted earlier append.
 
@@ -146,19 +159,19 @@ def _repair_history_tail(fd, size):
     A complete record without its newline is kept and terminated; an incomplete fragment is
     cut off, so every line of the history parses.
     """
-    if not size or os.pread(fd, 1, size - 1) == b"\n":
+    if not size or _pread_exact(fd, 1, size - 1) == b"\n":
         return b""
     end = size
     start = size
     while start > 0:
         block_start = max(0, start - BLOCK)
-        block = os.pread(fd, start - block_start, block_start)
+        block = _pread_exact(fd, start - block_start, block_start)
         cut = block.rfind(b"\n")
         if cut >= 0:
             start = block_start + cut + 1
             break
         start = block_start
-    fragment = os.pread(fd, end - start, start)
+    fragment = _pread_exact(fd, end - start, start)
     try:
         json.loads(fragment)
         return b"\n"

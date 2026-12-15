@@ -80,6 +80,21 @@ class ReportPublishTest(unittest.TestCase):
                 for line in lines[:-1]:
                     json.loads(line)
 
+    def test_short_reads_during_tail_repair_keep_intact_history(self):
+        self.out.mkdir(mode=0o700)
+        record = json.dumps({"conflicts": ["org/repo-%d" % i for i in range(20000)]}).encode()
+        # No prefix of a short read may itself be valid JSON.
+        original = b'{"n": 1, "padding": "xxxxxxxxxxxxxxxx"}\n' + record
+        (self.out / "history.jsonl").write_bytes(original)
+        real_pread = os.pread
+
+        def short(fd, length, offset):
+            # Return at most 7 bytes per call, as a short read may.
+            return real_pread(fd, min(length, 7), offset)
+        with mock.patch.object(publisher.os, "pread", short):
+            self.publish(history='{"n":2}')
+        self.assertEqual((self.out / "history.jsonl").read_bytes(), original + b'\n{"n":2}\n')
+
     def test_final_symlink_to_dot_in_a_shared_sticky_directory_is_refused(self):
         # After "link" -> "." no component remains and the descriptor is the sticky parent,
         # which was checked only as an ancestor.

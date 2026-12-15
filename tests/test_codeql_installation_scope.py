@@ -358,7 +358,7 @@ require('node:module').syncBuiltinESMExports();
         recorded = self.root / "publisher-env.json"
         wrapper = self.bin / "python3"
         wrapper.write_text(f"""#!/bin/sh
-"{real}" -I -c 'import json, os, sys; json.dump(dict(os.environ), open(sys.argv[1], "w"))' "{recorded}"
+"{real}" -I -c 'import json, os, sys; json.dump([n for n in ("GH_TOKEN", "GITHUB_TOKEN") if n in os.environ], open(sys.argv[1], "w"))' "{recorded}"
 exec "{real}" "$@"
 """)
         wrapper.chmod(0o755)
@@ -367,9 +367,8 @@ exec "{real}" "$@"
         finally:
             wrapper.unlink()
         self.assertEqual(result.returncode, 0, result.stderr)
-        env = json.loads(recorded.read_text())
-        self.assertNotIn("GH_TOKEN", env)
-        self.assertNotIn("GITHUB_TOKEN", env)
+        # Only the names of token variables present are recorded, never any value.
+        self.assertEqual(json.loads(recorded.read_text()), [])
 
     def test_scope_path_starting_with_a_dash_reaches_the_publisher(self):
         (self.root / "-scope.json").write_bytes(self.scope.read_bytes())
