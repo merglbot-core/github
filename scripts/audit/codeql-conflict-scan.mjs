@@ -489,6 +489,8 @@ function fsyncDirectory(path) {
 }
 
 // Create the output directory and make every new directory entry durable in its parent.
+// The output directory's own entry is synced on every run, because an earlier run may have
+// been interrupted between creating it and syncing its parent.
 function ensureOutputDirectory() {
   const created = [];
   for (let cursor = OUT_DIR; !existsSync(cursor); cursor = dirname(cursor)) {
@@ -496,23 +498,34 @@ function ensureOutputDirectory() {
     created.unshift(cursor);
   }
   mkdirSync(OUT_DIR, { recursive: true });
-  for (const path of created) fsyncDirectory(dirname(path));
+  const parents = new Set([...created.map(path => dirname(path)), dirname(OUT_DIR)]);
+  for (const path of parents) fsyncDirectory(path);
 }
 
-// The history file is never followed through a symlink. A final line left incomplete by an
-// interrupted run is terminated first, so this run's line stays parseable on its own.
+// The history file is never followed through a symlink and never shares latest.json's inode.
+// A final line left incomplete by an interrupted run is terminated first, so this run's line
+// stays parseable on its own. The record is written by one append; a short write is a failed
+// publication rather than a continued write that a concurrent appender could interleave.
 function appendHistory(text) {
   const flags = fsConstants.O_RDWR | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NOFOLLOW;
   const fd = openSync(HISTORY, flags, 0o600);
   try {
-    const { size } = fstatSync(fd);
+    const history = fstatSync(fd);
+    try {
+      const latest = lstatSync(LATEST);
+      if (latest.dev === history.dev && latest.ino === history.ino) throw new Error('history_aliases_latest');
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    const { size } = history;
     let prefix = '';
     if (size > 0) {
       const last = Buffer.alloc(1);
       if (readSync(fd, last, 0, 1, size - 1) !== 1) throw new Error('history_unreadable');
       if (last[0] !== 0x0a) prefix = '\n';
     }
-    writeAll(fd, prefix + text);
+    const record = Buffer.from(prefix + text);
+    if (writeSync(fd, record, 0, record.length, null) !== record.length) throw new Error('short_write');
     fsyncSync(fd);
   } finally {
     closeSync(fd);
@@ -538,9 +551,14 @@ function removeOrphanedTemporaries() {
     const match = TEMPORARY.exec(name);
     if (!match || Number(match[1]) === process.pid || processAlive(Number(match[1]))) continue;
     const path = join(OUT_DIR, name);
-    const entry = lstatSync(path);
-    if (!entry.isFile() || (scope && entry.dev === scope.dev && entry.ino === scope.ino)) continue;
-    unlinkSync(path);
+    try {
+      const entry = lstatSync(path);
+      if (!entry.isFile() || (scope && entry.dev === scope.dev && entry.ino === scope.ino)) continue;
+      unlinkSync(path);
+    } catch (error) {
+      // A concurrent run already removed it.
+      if (error.code !== 'ENOENT') throw error;
+    }
   }
 }
 

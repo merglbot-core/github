@@ -437,7 +437,8 @@ fs.openSync = function(path, flags) {
 
     def test_installation_scope_cannot_alias_a_report_file(self):
         original = self.scope
-        approved = original.read_bytes()
+        # run_scanner rewrites the scope as compact JSON; this independent copy is the expectation.
+        expected = json.dumps(json.loads(original.read_text())).encode()
         for name, link in (("history.jsonl", False), ("latest.json", True)):
             with self.subTest(name=name):
                 self.scope = original
@@ -449,13 +450,26 @@ fs.openSync = function(path, flags) {
                 if link:
                     os.link(self.scope, self.output / name)
                 else:
-                    (self.output / name).write_bytes(approved)
+                    (self.output / name).write_bytes(original.read_bytes())
                     self.scope = self.output / name
                 calls = len(self.calls_made())
                 result = self.run_scanner()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(len(self.calls_made()), calls)
-                self.assertEqual((self.output / name).read_bytes(), self.scope.read_bytes())
+                self.assertEqual((self.output / name).read_bytes(), expected)
+                self.assertEqual(self.scope.read_bytes(), expected)
+
+    def test_history_hardlinked_to_latest_is_refused(self):
+        self.assertEqual(self.run_scanner().returncode, 0)
+        latest = self.output / "latest.json"
+        previous = latest.read_bytes()
+        (self.output / "history.jsonl").unlink()
+        os.link(latest, self.output / "history.jsonl")
+        result = self.run_scanner()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("report publication failed", json.loads(result.stdout)["errors"])
+        self.assertEqual(latest.read_bytes(), previous)
+        json.loads(latest.read_text())
 
     def test_orphaned_temporary_of_a_dead_writer_is_removed(self):
         self.output.mkdir()
