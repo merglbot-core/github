@@ -23,7 +23,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync,
   mkdtempSync, chmodSync, rmSync, existsSync, lstatSync, realpathSync, fstatSync, writeSync,
-  openSync, closeSync, fsyncSync, renameSync, unlinkSync } from 'node:fs';
+  openSync, closeSync, fsyncSync, fchmodSync, renameSync, unlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve, dirname, basename } from 'node:path';
@@ -465,15 +465,24 @@ function collect() {
 
 // Replace latest.json atomically: a reader sees the complete old or the complete new report,
 // never a partly written one. The temporary file sits in the same directory, is created
-// exclusively and synced before the rename; the directory is synced after it. On macOS Node's
-// fsync uses F_FULLFSYNC. A failure leaves the previous latest.json and removes the temporary.
-// Path redirection and canary isolation are unchanged from before (tracked in #1133).
+// exclusively, gets the mode the report had (or the default mode under the umask for a new
+// report) and is synced before the rename; the directory is synced after it. On macOS Node's
+// fsync uses F_FULLFSYNC. A failure before the rename keeps the previous latest.json and removes
+// the temporary file; a failed directory sync after it leaves the new report visible without
+// confirmed durability. Path redirection and canary isolation are unchanged (#1133).
 function replaceLatest(text) {
+  let mode = 0o666 & ~process.umask();
+  try {
+    mode = lstatSync(LATEST).mode & 0o7777;
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
   const temp = join(OUT_DIR, `.latest.json.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
+  const fd = openSync(temp, 'wx', 0o600);
   let renamed = false;
   try {
-    const fd = openSync(temp, 'wx', 0o600);
     try {
+      fchmodSync(fd, mode);
       writeFileSync(fd, text);
       fsyncSync(fd);
     } finally {
@@ -483,7 +492,12 @@ function replaceLatest(text) {
     renamed = true;
   } finally {
     if (!renamed) {
-      try { unlinkSync(temp); } catch { /* nothing to remove */ }
+      try {
+        unlinkSync(temp);
+      } catch (error) {
+        // The original failure is reported; a temporary file that cannot be removed is named too.
+        if (error.code !== 'ENOENT') process.stderr.write(`codeql-conflict-scan: temporary report not removed: ${temp}\n`);
+      }
     }
   }
   const dir = openSync(OUT_DIR, 'r');

@@ -2,6 +2,7 @@
 
 import json
 import os
+import stat
 from pathlib import Path
 import subprocess
 import tempfile
@@ -241,10 +242,15 @@ else:
         self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 1)
 
     def test_latest_is_replaced_without_leftover_temporary_files(self):
-        for _ in range(2):
-            result = self.run_scanner()
-            self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.run_scanner()
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads((self.output / "latest.json").read_text())["status"], "OK")
+        os.chmod(self.output / "latest.json", 0o640)
+        result = self.run_scanner(fixture_mode="real_conflict")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(json.loads((self.output / "latest.json").read_text())["status"], "CONFLICT")
+        # The replacement keeps the mode the report had.
+        self.assertEqual(stat.S_IMODE((self.output / "latest.json").stat().st_mode), 0o640)
         self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["history.jsonl", "latest.json"])
         self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 2)
 
@@ -273,6 +279,26 @@ require('node:module').syncBuiltinESMExports();
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual((self.output / "latest.json").read_text(), previous)
                 self.assertEqual([p.name for p in self.output.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_existing_temporary_name_is_never_removed(self):
+        preload = self.root / "foreign-temp.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const open = fs.openSync;
+fs.openSync = function(path, flags, ...rest) {
+  if (String(path).endsWith('.tmp') && flags === 'wx') {
+    // Another process owns this name already.
+    fs.writeFileSync(path, 'foreign');
+  }
+  return open.call(this, path, flags, ...rest);
+};
+require('node:module').syncBuiltinESMExports();
+""")
+        result = self.run_scanner(preload=preload)
+        self.assertNotEqual(result.returncode, 0)
+        foreign = [p for p in self.output.iterdir() if p.name.endswith(".tmp")]
+        self.assertEqual(len(foreign), 1)
+        self.assertEqual(foreign[0].read_text(), "foreign")
 
     def test_regular_stdout_file_retries_short_writes_and_fails_on_no_progress(self):
         for blocked in (False, True):
