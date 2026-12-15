@@ -493,15 +493,25 @@ function replaceLatest(text) {
       closeSync(check);
     }
   }
-  // The directory is opened before anything changes, so a missing read permission fails while
-  // the previous report is still in place.
-  const dir = openSync(OUT_DIR, 'r');
+  // The directory is opened before the rename. Without read permission on it (writable and
+  // searchable only, which the former direct write allowed) the report is still replaced
+  // atomically, and the unconfirmed directory sync is named on stderr.
+  let dir = null;
+  try {
+    dir = openSync(OUT_DIR, 'r');
+  } catch (error) {
+    if (error.code !== 'EACCES') throw error;
+  }
   try {
     const temp = join(OUT_DIR, `.latest.json.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
     replaceThrough(temp, text);
-    fsyncSync(dir);
+    if (dir === null) {
+      process.stderr.write('codeql-conflict-scan: report replaced; directory sync not confirmed (directory not readable)\n');
+    } else {
+      fsyncSync(dir);
+    }
   } finally {
-    closeSync(dir);
+    if (dir !== null) closeSync(dir);
   }
 }
 

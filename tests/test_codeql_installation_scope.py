@@ -285,10 +285,9 @@ require('node:module').syncBuiltinESMExports();
                 self.assertEqual((self.output / "latest.json").read_text(), previous)
                 self.assertEqual([p.name for p in self.output.iterdir() if p.name.endswith(".tmp")], [])
 
-    def test_unreadable_output_directory_keeps_the_previous_report(self):
+    def test_unreadable_output_directory_still_gets_the_new_report(self):
         self.output.mkdir()
-        previous = '{"status": "PREVIOUS"}\n'
-        (self.output / "latest.json").write_text(previous)
+        (self.output / "latest.json").write_text('{"status": "PREVIOUS"}\n')
         os.chmod(self.output, 0o300)
         try:
             if os.access(self.output, os.R_OK):
@@ -296,8 +295,9 @@ require('node:module').syncBuiltinESMExports();
             result = self.run_scanner()
         finally:
             os.chmod(self.output, 0o700)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual((self.output / "latest.json").read_text(), previous)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("directory sync not confirmed", result.stderr)
+        self.assertEqual(json.loads((self.output / "latest.json").read_text())["status"], "OK")
         self.assertEqual([p.name for p in self.output.iterdir() if p.name.endswith(".tmp")], [])
 
     def test_read_only_report_is_not_replaced(self):
