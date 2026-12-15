@@ -136,26 +136,35 @@ def check_report_names(dir_fd, scope):
             raise PublishError("output_aliases_installation_scope")
 
 
-TAIL_LIMIT = 1 << 20
+BLOCK = 1 << 16
 
 
 def _repair_history_tail(fd, size):
-    """Return the prefix this record needs after an interrupted earlier append."""
+    """Return the prefix this record needs after an interrupted earlier append.
+
+    The start of the last line is searched backwards block by block, without a length limit.
+    A complete record without its newline is kept and terminated; an incomplete fragment is
+    cut off, so every line of the history parses.
+    """
     if not size or os.pread(fd, 1, size - 1) == b"\n":
         return b""
-    start = max(0, size - TAIL_LIMIT)
-    tail = os.pread(fd, size - start, start)
-    cut = tail.rfind(b"\n")
-    if cut >= 0 or start == 0:
-        fragment = tail[cut + 1:]
-        try:
-            json.loads(fragment)
-            return b"\n"
-        except ValueError:
-            os.ftruncate(fd, start + cut + 1)
-            return b""
-    # No line start within the limit: the tail cannot be a single valid record.
-    raise PublishError("history_tail_unreadable")
+    end = size
+    start = size
+    while start > 0:
+        block_start = max(0, start - BLOCK)
+        block = os.pread(fd, start - block_start, block_start)
+        cut = block.rfind(b"\n")
+        if cut >= 0:
+            start = block_start + cut + 1
+            break
+        start = block_start
+    fragment = os.pread(fd, end - start, start)
+    try:
+        json.loads(fragment)
+        return b"\n"
+    except ValueError:
+        os.ftruncate(fd, start)
+        return b""
 
 
 def append_history(dir_fd, record):

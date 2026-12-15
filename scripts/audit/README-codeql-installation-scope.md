@@ -32,7 +32,16 @@ and clears secondary token variables so an expired lease cannot fall back to
 the operator's saved `gh` login.
 Workflow inspection requires Ruby with its standard YAML/Psych library on the
 scheduled host. Keep `codeql_workflow_probe.rb` beside the scanner when installing it;
-verify that dependency before replacing the existing scheduled script. The
+verify that dependency before replacing the existing scheduled script.
+Report publication requires `python3` (3.9 or newer, standard library only) on
+the scheduled host. Keep `codeql_report_publish.py` beside the scanner as well
+and verify it before replacing the scheduled script, for example with
+`python3 -I codeql_report_publish.py --help`. Without it a scan completes but
+reports `report publication failed` and exits 1. The publisher writes the
+history record first and then replaces `latest.json` atomically, with every
+write relative to a pinned directory descriptor. The output directory must be
+owned by the scanning user and not writable by others, and its ancestors must be
+owned by that user or root and shared only when sticky. The
 probe parses YAML structure without executing it. Scheduled mode follows
 reusable calls and treats unreadable or unresolved calls as unswept. In
 installation mode with default setup enabled, an active reusable call from a

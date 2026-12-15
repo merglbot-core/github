@@ -66,6 +66,20 @@ class ReportPublishTest(unittest.TestCase):
         lines = (self.out / "history.jsonl").read_text().splitlines()
         self.assertEqual([json.loads(line)["at"] for line in lines], ["old", "next"])
 
+    def test_long_last_line_is_repaired_without_a_length_limit(self):
+        self.out.mkdir(mode=0o700)
+        long_record = json.dumps({"conflicts": ["org/repo-%d" % i for i in range(60000)]}).encode()
+        self.assertGreater(len(long_record), 3 * publisher.BLOCK)
+        for tail, expected in ((long_record, 3), (long_record[:-5], 2)):
+            with self.subTest(complete=tail == long_record):
+                (self.out / "history.jsonl").write_bytes(b'{"n":1}\n' + long_record + b"\n" + tail)
+                self.publish(history='{"n":2}')
+                lines = (self.out / "history.jsonl").read_bytes().split(b"\n")
+                self.assertEqual(lines[-1], b"")
+                self.assertEqual(len(lines) - 1, expected + 1)
+                for line in lines[:-1]:
+                    json.loads(line)
+
     def test_final_symlink_to_dot_in_a_shared_sticky_directory_is_refused(self):
         # After "link" -> "." no component remains and the descriptor is the sticky parent,
         # which was checked only as an ancestor.

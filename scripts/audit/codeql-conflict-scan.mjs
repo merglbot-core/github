@@ -470,9 +470,10 @@ function publishReport() {
     latest: JSON.stringify(report, null, 2) + '\n',
     history: JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }),
   });
-  const publisher = ['-I', fileURLToPath(new URL('./codeql_report_publish.py', import.meta.url)), '--output-dir', OUT_DIR];
+  // Values are passed as `--name=value`, so a path that starts with `-` stays a value.
+  const publisher = ['-I', fileURLToPath(new URL('./codeql_report_publish.py', import.meta.url)), `--output-dir=${OUT_DIR}`];
   // The scanner and the publisher share the working directory, so the scope path is passed as given.
-  if (scopeFile) publisher.push('--installation-scope', scopeFile, '--scheduled-dir', SCHEDULED_DIR);
+  if (scopeFile) publisher.push(`--installation-scope=${scopeFile}`, `--scheduled-dir=${SCHEDULED_DIR}`);
   try {
     validateOutputIsolation();
     // The publisher needs only local files and stdin; it never receives the token.

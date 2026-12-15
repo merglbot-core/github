@@ -371,6 +371,18 @@ exec "{real}" "$@"
         self.assertNotIn("GH_TOKEN", env)
         self.assertNotIn("GITHUB_TOKEN", env)
 
+    def test_scope_path_starting_with_a_dash_reaches_the_publisher(self):
+        (self.root / "-scope.json").write_bytes(self.scope.read_bytes())
+        cwd = os.getcwd()
+        os.chdir(self.root)
+        try:
+            self.scope = Path("-scope.json")
+            result = self.run_scanner()
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.output / "latest.json").exists())
+
     def test_exact_installation_scope_scans_without_user_or_org_discovery(self):
         result = self.run_scanner()
         self.assertEqual(result.returncode, 0, result.stderr)
