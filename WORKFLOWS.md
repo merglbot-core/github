@@ -90,6 +90,15 @@ flags. Access mismatches or ambiguous public grants require a separate authorize
 IAM change; staging does not perform it. The caller needs permission to read the
 service IAM policy; a failed read stops before deployment.
 
+Legacy deployment (no `staged_health_path`) passes `--allow-unauthenticated` or
+`--no-allow-unauthenticated`, and both write the service IAM policy
+(`run.services.setIamPolicy`). `manage_invoker_iam` (default `true`) keeps that
+behaviour. A caller whose invoker binding is managed outside the deploy sets
+`manage_invoker_iam: false`: neither flag is passed, an existing service keeps its
+IAM policy unchanged, and the deploy identity needs no `setIamPolicy`
+(merglbot-core/merglbot-admin#2004). A new service deployed this way starts
+without an anonymous invoker grant.
+
 ### Returning from staged to legacy deployment
 
 Disabling `staged_health_path` alone is **not a rollback**. `--no-traffic` and
