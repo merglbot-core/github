@@ -19,7 +19,11 @@ from dataclasses import dataclass
 from typing import Any
 
 
-ALLOWED_ROLLOUT_TIERS = {"core", "public", "client", "private", "shared"}
+ALLOWED_ROLLOUT_TIERS = {"core", "public", "client", "private", "shared", "telemetry"}
+# Rows in this tier exist only so the V6 check-run miner (which reads enabled
+# manifest rows) covers the repository. They are never copy-deploy or rollout
+# targets and must not carry a review owner (merglbot-core/merglbot-admin#878).
+TELEMETRY_ONLY_TIER = "telemetry"
 ALLOWED_ADMISSION_STATES = {"baseline_only", "advisory_docs_pilot"}
 ALLOWED_DEPLOY_MODES = {"copy_target", "canonical_self"}
 ALLOWED_REVIEW_OWNER_POLICIES = {"hard_gate", "advisory", "no_owner"}
@@ -443,6 +447,13 @@ def validate_manifest(
             raise SystemExit(
                 f"{manifest_path} repos[{index}].rollout_tier must be one of {sorted(ALLOWED_ROLLOUT_TIERS)}"
             )
+        if rollout_tier == TELEMETRY_ONLY_TIER and (
+            repo_entry.get("review_owner_policy") != "no_owner" or repo_entry.get("deploy_mode") != "copy_target"
+        ):
+            raise SystemExit(
+                f"{manifest_path} repos[{index}] rollout_tier=telemetry requires "
+                "review_owner_policy=no_owner and deploy_mode=copy_target"
+            )
 
         admission_state = repo_entry["admission_state"]
         if admission_state not in ALLOWED_ADMISSION_STATES:
@@ -509,12 +520,15 @@ def render_target_repos(manifest: dict[str, Any]) -> str:
         #   python3 scripts/pr-assistant/repo-policy-manifest.py sync-target-repos --check
         #   python3 scripts/pr-assistant/repo-policy-manifest.py sync-target-repos --write
         # Enabled copy-deploy targets only. canonical_self entries stay in the manifest and coverage audit only.
+        # rollout_tier=telemetry rows are V6 miner coverage only and never copy-deploy or rollout targets.
         """
     )
     lines = [header.rstrip(), ""]
     last_org = None
     for entry in manifest["repos"]:
         if not entry["enabled"] or entry["deploy_mode"] != "copy_target":
+            continue
+        if entry["rollout_tier"] == TELEMETRY_ONLY_TIER:
             continue
         org = entry["repo"].split("/", 1)[0]
         if org != last_org and last_org is not None:
