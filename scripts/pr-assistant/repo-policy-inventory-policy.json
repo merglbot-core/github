@@ -84,7 +84,7 @@
       "enabled": false,
       "review_owner_policy": "no_owner",
       "rollout_tier": "core",
-      "notes": "Local Fleet Deck tool with zero workflows by design; v6 coverage via dynamic fleet discovery + branch-protection required check, not v3 copy-deploy."
+      "notes": "Local Fleet Deck tool with zero workflows by design; v6 review coverage comes from dynamic fleet discovery and the branch-protection required check, not from the v3 copy-deploy machinery, so the repo is enrolled as a disabled no_owner row."
     },
     "merglbot-denatura/denatura-btf-data": {
       "enabled": false,
@@ -114,6 +114,9 @@
     "merglbot-core/tf-modules-": {
       "notes": "Repo slug intentionally ends with a trailing hyphen."
     },
+    "merglbot-proteinaco/proteinaco-gmc-feed-enhancer": {
+      "notes": "New Proteinaco GMC feed migration repo; bootstrap PR installs repo-local PR Assistant workflow before runtime implementation."
+    },
     "merglbot-proteinaco/cac-crc-exporter": {
       "review_owner_policy": "no_owner",
       "notes": "No active PR Assistant review owner in the 2026-05-31 rollout audit; keep out of required-check scope until ownership is deployed."
@@ -126,6 +129,241 @@
       "enabled": false,
       "review_owner_policy": "no_owner",
       "notes": "Archived/inert repo; explicitly included in the 51-repo delivery matrix as no_owner."
+    },
+    "merglbot-autodoplnky/.github": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-autodoplnky/business-analytics": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-cerano/.github": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-cerano/analytics": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-cerano/pricing-impact": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-core/client-analytics-template": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-core/creative-review-api": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-core/docs-keeper": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-core/feed-enhancer-core": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-core/forecast-engine": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-core/github-security-auditor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-core/marketing-measurement": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-core/mcp-server": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-core/monitoring": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-core/planning-api": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-core/repo-template": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-core/report-discussions-api": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-core/shoptet-search": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-core/v6-showcase": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-denatura/acquisition-analysis": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/autodoplnky-forecast-exporter": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/bing-ads-extractor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/chatgpt-ads-costs-extractor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/currency-rates-extractor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/denatura-custom-tasks-extractor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/denatura-marketing-planning-ingest": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/favi-costs-extractor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/glami-costs-extractor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/gsheets-cost-extractor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/hodinarstvi-brand-demand-extractor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/hodinarstvi-forecast-exporter": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/pinterest-extractor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/pipeline-doctor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/proteinaco-custom-tasks-extractor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/search-console-extractor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/simplia-extractor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/sklik-costs-extractor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/srovname-costs-extractor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/tally-extractor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-extractors/tiktok-costs-extractor": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-kiteboarding/business-analytics": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-proteinaco/acquisition-analysis": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-proteinaco/analytics": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-proteinaco/business-analytics": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-proteinaco/pricing-analysis": {
+      "review_owner_policy": "no_owner",
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+    },
+    "merglbot-core/.github": {
+      "enabled": false,
+      "review_owner_policy": "no_owner",
+      "notes": "Outside V6 telemetry scope (merglbot-core/merglbot-admin#878): no V6 check-run on PR heads in the 14 days before 2026-12-19."
+    },
+    "merglbot-core/pricing-elasticity-engine": {
+      "enabled": false,
+      "review_owner_policy": "no_owner",
+      "notes": "Outside V6 telemetry scope (merglbot-core/merglbot-admin#878): no V6 check-run on PR heads in the 14 days before 2026-12-19."
+    },
+    "merglbot-denatura/.github": {
+      "enabled": false,
+      "review_owner_policy": "no_owner",
+      "notes": "Outside V6 telemetry scope (merglbot-core/merglbot-admin#878): no V6 check-run on PR heads in the 14 days before 2026-12-19."
+    },
+    "merglbot-extractors/.github": {
+      "enabled": false,
+      "review_owner_policy": "no_owner",
+      "notes": "Outside V6 telemetry scope (merglbot-core/merglbot-admin#878): no V6 check-run on PR heads in the 14 days before 2026-12-19."
+    },
+    "merglbot-extractors/ads-campaign-builder": {
+      "enabled": false,
+      "review_owner_policy": "no_owner",
+      "notes": "Outside V6 telemetry scope (merglbot-core/merglbot-admin#878): no V6 check-run on PR heads in the 14 days before 2026-12-19."
+    },
+    "merglbot-extractors/hodinarstvi-ads-text-revision": {
+      "enabled": false,
+      "review_owner_policy": "no_owner",
+      "notes": "Outside V6 telemetry scope (merglbot-core/merglbot-admin#878): no V6 check-run on PR heads in the 14 days before 2026-12-19."
+    },
+    "merglbot-milan-private/kokpit-state": {
+      "enabled": false,
+      "review_owner_policy": "no_owner",
+      "notes": "Outside V6 telemetry scope (merglbot-core/merglbot-admin#878): no V6 check-run on PR heads in the 14 days before 2026-12-19."
+    },
+    "merglbot-proteinaco/.github": {
+      "enabled": false,
+      "review_owner_policy": "no_owner",
+      "notes": "Outside V6 telemetry scope (merglbot-core/merglbot-admin#878): no V6 check-run on PR heads in the 14 days before 2026-12-19."
+    },
+    "merglbot-public/.github": {
+      "enabled": false,
+      "review_owner_policy": "no_owner",
+      "notes": "Outside V6 telemetry scope (merglbot-core/merglbot-admin#878): no V6 check-run on PR heads in the 14 days before 2026-12-19."
+    },
+    "merglbot-extractors/cerano-shoptet-export-extractor": {
+      "enabled": false,
+      "review_owner_policy": "no_owner",
+      "notes": "Archived repo; out of V6 telemetry scope (merglbot-core/merglbot-admin#878)."
+    },
+    "merglbot-extractors/ruzovyslon-forecast-exporter": {
+      "enabled": false,
+      "review_owner_policy": "no_owner",
+      "notes": "Archived repo; out of V6 telemetry scope (merglbot-core/merglbot-admin#878)."
     }
   }
 }
