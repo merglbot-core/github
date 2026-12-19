@@ -22,7 +22,9 @@
 
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync,
-  mkdtempSync, chmodSync, rmSync, existsSync, lstatSync, realpathSync, fstatSync, writeSync } from 'node:fs';
+  mkdtempSync, chmodSync, rmSync, existsSync, lstatSync, realpathSync, fstatSync, writeSync,
+  openSync, closeSync, fsyncSync, fchmodSync, renameSync, constants } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve, dirname, basename } from 'node:path';
 
@@ -461,11 +463,87 @@ function collect() {
     : report.conflicts.length ? 2 : 0;
 }
 
+// Replace latest.json atomically: a reader sees the complete old or the complete new report,
+// never a partly written one. The new report is an exclusive temporary file in the same
+// directory, set to mode 0600 through its descriptor before anything is written (no path-based
+// permission change and no helper process), synced and renamed over latest.json; the directory
+// is synced after it. On macOS Node's fsync uses F_FULLFSYNC. Like any new file written by the
+// former direct write, it gets the access control entries the output directory passes on; the
+// mode, owner or ACL of the file it replaces are not carried over. A symlinked or non-regular
+// latest.json is refused, and an existing report must be writable, as for the former direct
+// write. A failure before the rename keeps the previous report and removes only a temporary
+// file this run created; a failed directory sync after it leaves the new report visible without
+// confirmed durability. Path redirection and canary isolation are unchanged (#1133).
+function replaceLatest(text) {
+  let previous = null;
+  try {
+    previous = lstatSync(LATEST);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  if (previous?.isSymbolicLink()) throw new Error('output_file_symlink_denied');
+  if (previous && !previous.isFile()) throw new Error('output_file_not_regular');
+  if (previous) {
+    // Write access as for the former direct write. The open never blocks; a FIFO swapped in after
+    // the lstat is refused by the fstat before anything is written.
+    const check = openSync(LATEST, constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (!fstatSync(check).isFile()) throw new Error('output_file_not_regular');
+    } finally {
+      closeSync(check);
+    }
+  }
+  // The directory is opened before the rename. Without read permission on it (writable and
+  // searchable only, which the former direct write allowed) the report is still replaced
+  // atomically, and the unconfirmed directory sync is named on stderr.
+  let dir = null;
+  try {
+    dir = openSync(OUT_DIR, 'r');
+  } catch (error) {
+    if (error.code !== 'EACCES') throw error;
+  }
+  try {
+    const temp = join(OUT_DIR, `.latest.json.${process.pid}.${randomBytes(8).toString('hex')}.tmp`);
+    replaceThrough(temp, text);
+    if (dir === null) {
+      process.stderr.write('codeql-conflict-scan: report replaced; directory sync not confirmed (directory not readable)\n');
+    } else {
+      fsyncSync(dir);
+    }
+  } finally {
+    if (dir !== null) closeSync(dir);
+  }
+}
+
+function replaceThrough(temp, text) {
+  const fd = openSync(temp, 'wx', 0o600);
+  let renamed = false;
+  try {
+    try {
+      fchmodSync(fd, 0o600);
+      writeFileSync(fd, text);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, LATEST);
+    renamed = true;
+  } finally {
+    if (!renamed) {
+      try {
+        rmSync(temp, { force: true });
+      } catch {
+        process.stderr.write(`codeql-conflict-scan: temporary report not removed: ${temp}\n`);
+      }
+    }
+  }
+}
+
 function publishReport() {
   report.finished_at = new Date().toISOString();
   validateOutputIsolation();
   mkdirSync(OUT_DIR, { recursive: true });
-  writeFileSync(LATEST, JSON.stringify(report, null, 2) + '\n');
+  replaceLatest(JSON.stringify(report, null, 2) + '\n');
   appendFileSync(HISTORY, JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
   return wantJson ? JSON.stringify(report) + '\n'
     : `codeql-conflict-scan ${report.status}: swept ${report.repos_swept}/${report.repos_active} active repos in ${Object.keys(report.orgs).length} orgs; default-setup=${report.default_setup_configured} advanced=${report.advanced_workflow} conflicts=${report.conflicts.length} unswept=${report.unswept.length} unreadable=${report.unreadable.length}\n`;

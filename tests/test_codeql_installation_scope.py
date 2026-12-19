@@ -2,6 +2,8 @@
 
 import json
 import os
+import sys
+import stat
 from pathlib import Path
 import subprocess
 import tempfile
@@ -239,6 +241,165 @@ else:
         self.assertGreater(len(json.dumps(expected)), 128 * 1024)
         self.assertEqual(json.loads(result.stdout), expected)
         self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 1)
+
+    def test_latest_is_replaced_without_leftover_temporary_files(self):
+        result = self.run_scanner()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads((self.output / "latest.json").read_text())["status"], "OK")
+        os.chmod(self.output / "latest.json", 0o640)
+        # A reader holding the old report keeps reading it; the path shows the new one.
+        with (self.output / "latest.json").open() as reader:
+            result = self.run_scanner(fixture_mode="real_conflict")
+            self.assertEqual(json.loads(reader.read())["status"], "OK")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(json.loads((self.output / "latest.json").read_text())["status"], "CONFLICT")
+        # The new report has mode 0600, whatever mode the old one had.
+        self.assertEqual(stat.S_IMODE((self.output / "latest.json").stat().st_mode), 0o600)
+        self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["history.jsonl", "latest.json"])
+        self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 2)
+
+    def test_failed_replacement_keeps_the_previous_latest(self):
+        for failing in ("renameSync", "fsyncSync"):
+            with self.subTest(failing=failing):
+                self.output.mkdir(exist_ok=True)
+                previous = '{"status": "PREVIOUS"}\n'
+                (self.output / "latest.json").write_text(previous)
+                preload = self.root / "fail-replace.cjs"
+                preload.write_text("""
+const fs = require('node:fs');
+const real = fs.FAILING;
+fs.FAILING = function(...args) {
+  const target = typeof args[0] === 'number' ? '' : String(args[1] ?? args[0]);
+  if (FAILING_IS_RENAME ? target.endsWith('latest.json') : typeof args[0] === 'number') {
+    const error = new Error('injected-FAILING');
+    error.code = 'EIO';
+    throw error;
+  }
+  return real.apply(this, args);
+};
+require('node:module').syncBuiltinESMExports();
+""".replace("FAILING_IS_RENAME", "true" if failing == "renameSync" else "false").replace("FAILING", failing))
+                result = self.run_scanner(preload=preload)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("injected-" + failing, result.stderr)
+                self.assertEqual((self.output / "latest.json").read_text(), previous)
+                self.assertEqual([p.name for p in self.output.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_unreadable_output_directory_still_gets_the_new_report(self):
+        self.output.mkdir()
+        (self.output / "latest.json").write_text('{"status": "PREVIOUS"}\n')
+        os.chmod(self.output, 0o300)
+        try:
+            if os.access(self.output, os.R_OK):
+                self.skipTest("this identity can read a 0300 directory")
+            result = self.run_scanner()
+        finally:
+            os.chmod(self.output, 0o700)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("directory sync not confirmed", result.stderr)
+        self.assertEqual(json.loads((self.output / "latest.json").read_text())["status"], "OK")
+        self.assertEqual([p.name for p in self.output.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_read_only_report_is_not_replaced(self):
+        self.output.mkdir()
+        previous = '{"status": "PREVIOUS"}\n'
+        (self.output / "latest.json").write_text(previous)
+        os.chmod(self.output / "latest.json", 0o444)
+        if os.access(self.output / "latest.json", os.W_OK):
+            self.skipTest("this identity can write a 0444 file")
+        result = self.run_scanner()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.output / "latest.json").read_text(), previous)
+        self.assertEqual([p.name for p in self.output.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_report_mode_is_0600_under_any_umask(self):
+        self.output.mkdir()
+        # The temporary report is created under a umask that removes the owner's write bit
+        # (applied around that one call, so the gh fixtures keep working).
+        preload = self.root / "umask.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const open = fs.openSync;
+fs.openSync = function(path, ...rest) {
+  if (!String(path).endsWith('.tmp')) return open.call(this, path, ...rest);
+  const previous = process.umask(0o277);
+  try { return open.call(this, path, ...rest); } finally { process.umask(previous); }
+};
+require('node:module').syncBuiltinESMExports();
+""")
+        result = self.run_scanner(preload=preload)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(stat.S_IMODE((self.output / "latest.json").stat().st_mode), 0o600)
+        # The next run can replace it again.
+        self.assertEqual(self.run_scanner(preload=preload).returncode, 0)
+
+    def test_publication_runs_no_helper_process(self):
+        # From the creation of the temporary report on, every process-starting API is refused.
+        preload = self.root / "no-helper.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const cp = require('node:child_process');
+let publishing = false;
+const mkdir = fs.mkdirSync;
+fs.mkdirSync = function(...args) {
+  // Publication starts with creating the output directory.
+  publishing = true;
+  process.stderr.write('publication-started\\n');
+  return mkdir.apply(this, args);
+};
+for (const name of ['execFileSync', 'execSync', 'spawnSync', 'execFile', 'exec', 'spawn', 'fork']) {
+  const real = cp[name];
+  cp[name] = function(...args) {
+    if (publishing) throw new Error('helper-called:' + name);
+    return real.apply(this, args);
+  };
+}
+require('node:module').syncBuiltinESMExports();
+""")
+        result = self.run_scanner(preload=preload)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("publication-started", result.stderr)
+        self.assertNotIn("helper-called", result.stderr)
+
+    def test_non_regular_report_name_is_refused(self):
+        self.output.mkdir()
+        os.mkfifo(self.output / "latest.json")
+        result = self.run_scanner()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(stat.S_ISFIFO((self.output / "latest.json").lstat().st_mode))
+
+    def test_scheduled_symlinked_report_is_not_replaced(self):
+        target = self.root / "elsewhere.json"
+        target.write_text('{"status": "PREVIOUS"}\n')
+        os.chmod(target, 0o600)
+        report_dir = self.root / ".merglbot" / "codeql-conflict"
+        report_dir.mkdir(parents=True)
+        (report_dir / "latest.json").symlink_to(target)
+        result = self.run_scanner(installation=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((report_dir / "latest.json").is_symlink())
+        self.assertEqual(target.read_text(), '{"status": "PREVIOUS"}\n')
+        self.assertEqual([p.name for p in report_dir.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_existing_temporary_name_is_never_removed(self):
+        preload = self.root / "foreign-temp.cjs"
+        preload.write_text("""
+const fs = require('node:fs');
+const open = fs.openSync;
+fs.openSync = function(path, flags, ...rest) {
+  if (String(path).endsWith('.tmp') && flags === 'wx') {
+    // Another process owns this name already.
+    fs.writeFileSync(path, 'foreign');
+  }
+  return open.call(this, path, flags, ...rest);
+};
+require('node:module').syncBuiltinESMExports();
+""")
+        result = self.run_scanner(preload=preload)
+        self.assertNotEqual(result.returncode, 0)
+        foreign = [p for p in self.output.iterdir() if p.name.endswith(".tmp")]
+        self.assertEqual(len(foreign), 1)
+        self.assertEqual(foreign[0].read_text(), "foreign")
 
     def test_regular_stdout_file_retries_short_writes_and_fails_on_no_progress(self):
         for blocked in (False, True):
