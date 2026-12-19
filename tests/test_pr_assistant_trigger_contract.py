@@ -168,6 +168,29 @@ class TriggerContractTests(unittest.TestCase):
         for repo in no_owner_repos - legacy_no_owner:
             self.assertIn("merglbot-core/merglbot-admin#878", by_repo[repo]["notes"])
 
+    def test_telemetry_tier_rows_never_reach_copy_deploy_targets(self):
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        telemetry = {
+            entry["repo"]
+            for entry in manifest["repos"]
+            if entry["rollout_tier"] == "telemetry"
+        }
+        self.assertEqual(len(telemetry), 45)
+        for entry in manifest["repos"]:
+            if entry["repo"] in telemetry:
+                # Enabled so the V6 check-run miner covers the repo, but never owned.
+                self.assertTrue(entry["enabled"])
+                self.assertEqual(entry["review_owner_policy"], "no_owner")
+
+        target_text = (MANIFEST.parent / "target-repos.txt").read_text(encoding="utf-8")
+        target_repos = {
+            line.strip()
+            for line in target_text.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+        self.assertFalse(telemetry & target_repos)
+        self.assertNotIn("merglbot-extractors/ruzovyslon-forecast-exporter", target_repos)
+
     def test_archived_repos_stay_no_owner_and_disabled(self):
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
         by_repo = {entry["repo"]: entry for entry in manifest["repos"]}

@@ -25,14 +25,14 @@
     {
       "repo": "merglbot-autodoplnky/.github",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-autodoplnky/autodoplnky-web",
@@ -49,38 +49,38 @@
     {
       "repo": "merglbot-autodoplnky/business-analytics",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-cerano/.github",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-cerano/analytics",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-cerano/cerano-web",
@@ -109,14 +109,14 @@
     {
       "repo": "merglbot-cerano/pricing-impact",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-cerano/product-forecasting",
@@ -181,26 +181,26 @@
     {
       "repo": "merglbot-core/client-analytics-template",
       "enabled": true,
-      "rollout_tier": "core",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-core/creative-review-api",
       "enabled": true,
-      "rollout_tier": "core",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-core/dataform",
@@ -217,14 +217,14 @@
     {
       "repo": "merglbot-core/docs-keeper",
       "enabled": true,
-      "rollout_tier": "core",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-core/fb-viz-api",
@@ -241,14 +241,14 @@
     {
       "repo": "merglbot-core/feed-enhancer-core",
       "enabled": true,
-      "rollout_tier": "core",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-core/fleet-deck",
@@ -265,14 +265,14 @@
     {
       "repo": "merglbot-core/forecast-engine",
       "enabled": true,
-      "rollout_tier": "core",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-core/github",
@@ -289,14 +289,14 @@
     {
       "repo": "merglbot-core/github-security-auditor",
       "enabled": true,
-      "rollout_tier": "core",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-core/infra",
@@ -313,26 +313,26 @@
     {
       "repo": "merglbot-core/marketing-measurement",
       "enabled": true,
-      "rollout_tier": "core",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-core/mcp-server",
       "enabled": true,
-      "rollout_tier": "core",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-core/merglbot-admin",
@@ -349,26 +349,26 @@
     {
       "repo": "merglbot-core/monitoring",
       "enabled": true,
-      "rollout_tier": "core",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-core/planning-api",
       "enabled": true,
-      "rollout_tier": "core",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-core/platform",
@@ -409,38 +409,38 @@
     {
       "repo": "merglbot-core/repo-template",
       "enabled": true,
-      "rollout_tier": "core",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-core/report-discussions-api",
       "enabled": true,
-      "rollout_tier": "core",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-core/shoptet-search",
       "enabled": true,
-      "rollout_tier": "core",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-core/tf-modules-",
@@ -457,14 +457,14 @@
     {
       "repo": "merglbot-core/v6-showcase",
       "enabled": true,
-      "rollout_tier": "core",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-denatura/.github",
@@ -481,14 +481,14 @@
     {
       "repo": "merglbot-denatura/acquisition-analysis",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-denatura/denatura-btf-data",
@@ -577,26 +577,26 @@
     {
       "repo": "merglbot-extractors/autodoplnky-forecast-exporter",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/bing-ads-extractor",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/cerano-forecast-exporter",
@@ -625,26 +625,26 @@
     {
       "repo": "merglbot-extractors/chatgpt-ads-costs-extractor",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/currency-rates-extractor",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/denatura-additional-costs-extractor",
@@ -661,14 +661,14 @@
     {
       "repo": "merglbot-extractors/denatura-custom-tasks-extractor",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/denatura-forecast-exporter",
@@ -685,14 +685,14 @@
     {
       "repo": "merglbot-extractors/denatura-marketing-planning-ingest",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/denatura-shoptet-export-extractor",
@@ -721,14 +721,14 @@
     {
       "repo": "merglbot-extractors/favi-costs-extractor",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/ga4-extractor",
@@ -745,26 +745,26 @@
     {
       "repo": "merglbot-extractors/glami-costs-extractor",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/gsheets-cost-extractor",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/heureka-costs-extractor",
@@ -793,62 +793,62 @@
     {
       "repo": "merglbot-extractors/hodinarstvi-brand-demand-extractor",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/hodinarstvi-forecast-exporter",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/pinterest-extractor",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/pipeline-doctor",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/proteinaco-custom-tasks-extractor",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/ruzovyslon-forecast-exporter",
@@ -865,14 +865,14 @@
     {
       "repo": "merglbot-extractors/search-console-extractor",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/shoptet-extractor",
@@ -889,62 +889,62 @@
     {
       "repo": "merglbot-extractors/simplia-extractor",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/sklik-costs-extractor",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/srovname-costs-extractor",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/tally-extractor",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-extractors/tiktok-costs-extractor",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-hodinarstvibechyne/hodinarstvi-web",
@@ -961,14 +961,14 @@
     {
       "repo": "merglbot-kiteboarding/business-analytics",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-kiteboarding/kiteboarding-web",
@@ -1045,26 +1045,26 @@
     {
       "repo": "merglbot-proteinaco/acquisition-analysis",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-proteinaco/analytics",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-proteinaco/basket-analysis",
@@ -1105,14 +1105,14 @@
     {
       "repo": "merglbot-proteinaco/business-analytics",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-proteinaco/cac-crc-exporter",
@@ -1129,14 +1129,14 @@
     {
       "repo": "merglbot-proteinaco/pricing-analysis",
       "enabled": true,
-      "rollout_tier": "client",
+      "rollout_tier": "telemetry",
       "admission_state": "baseline_only",
       "human_merge_only": true,
       "review_owner_policy": "no_owner",
       "deploy_mode": "copy_target",
       "expected_workflow": ".github/workflows/merglbot-pr-v3-on-demand.yml",
       "expected_step1": "scripts/pr-assistant/pr-assistant-step1-parallel-api-calls.sh",
-      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; no v3 copy deploy, no review-owner rollout."
+      "notes": "V6 telemetry scope only (merglbot-core/merglbot-admin#878, D-P-29381/5): V6 check-runs observed on PR heads 2026-12-19; excluded from target-repos.txt, never a copy-deploy or rollout target."
     },
     {
       "repo": "merglbot-proteinaco/proteinaco-forecast-exporter",
