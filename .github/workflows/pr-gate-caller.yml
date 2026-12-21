@@ -37,7 +37,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
-    uses: merglbot-core/github/.github/workflows/pr-gate.yml@52f6168e63eb1b3cdebd5fd1866bb6299c8617c1
+    uses: merglbot-core/github/.github/workflows/pr-gate.yml@1f83b991e59a22a43c0827892b54f17b00d6cdc0
     with:
       # ubuntu-slim (merglbot-core/github#913): 1 vCPU at 0.002 USD/min instead of 0.006;
       # pilot 23.-24. 9. 2026: 10/10 green runs, 13-21 s. Rollback: delete this input.
