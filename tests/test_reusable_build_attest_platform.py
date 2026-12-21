@@ -1,4 +1,8 @@
-"""Execute the workflow signing step with a fake gcloud; no cloud calls."""
+"""Bind the reusable build workflow's attestation and provenance wiring offline.
+
+The attestation script runs against a fake gcloud and the provenance action's
+script against fixture values; nothing calls the cloud, fetches code or runs git.
+"""
 import os
 import hashlib
 import json
@@ -38,20 +42,52 @@ PROVENANCE_ACTION_ENV = {
     'BUILD_CONTEXT': '${{ inputs.context }}',
     'BUILD_DOCKERFILE': '${{ inputs.dockerfile }}',
 }
-# Applied to parsed string values only: `steps.provenance.outputs.<name>` in the
-# dot form or the bracket form (either quote, optional spaces inside the
-# brackets), in any letter case.
-PROVENANCE_REFERENCE = re.compile(
-    r"""\bsteps(?:\.provenance|\[\s*(['"])provenance\1\s*\])"""
-    r"""(?:\.outputs|\[\s*(['"])outputs\2\s*\])"""
-    r"""(?:\.([A-Za-z0-9_-]+)|\[\s*(['"])(.*?)\4\s*\])""", re.IGNORECASE)
+ATTEST_REGISTRY = 'europe-west1-docker.pkg.dev/merglbot-artifacts/platform'
+ATTEST_IMAGE = ATTEST_REGISTRY + '/test'
+ATTESTOR = 'projects/merglbot-artifacts/attestors/merglbot-build-attestor'
+ATTEST_KEY = ('projects/merglbot-artifacts/locations/europe-west1/keyRings/binary-auth-keyring/'
+              'cryptoKeys/attestor-signing-key/cryptoKeyVersions/1')
+ATTEST_ENV = {
+    'IMAGE': '${{ inputs.registry }}/${{ inputs.image_name }}',
+    'INDEX_DIGEST': '${{ needs.build.outputs.digest }}',
+    'PLATFORM_DIGEST': '${{ needs.build.outputs.platform_digest }}',
+}
+# Applied to expressions only (see expressions()): `steps.provenance.outputs`
+# in the dot or the bracket form, with optional spaces between the parts, in
+# any letter case. Each occurrence must be followed by a literal output name.
+PROVENANCE_PREFIX = re.compile(
+    r"""\bsteps\s*(?:\.\s*provenance\b|\[\s*(['"])provenance\1\s*\])"""
+    r"""\s*(?:\.\s*outputs\b|\[\s*(['"])outputs\2\s*\])""", re.IGNORECASE)
+PROVENANCE_NAME = re.compile(r"""\s*(?:\.\s*([A-Za-z0-9_-]+)|\[\s*(['"])([^'"\]]*)\2\s*\])""")
+STEP_INDEX = re.compile(r"""\bsteps\s*\[""", re.IGNORECASE)
+STEP_LITERAL_INDEX = re.compile(r"""\s*(['"])[^'"\]]*\1\s*\]""")
+# The fake gcloud logs its arguments as one JSON line per call, fails with 9 for
+# FAIL_DIGEST and names each occurrence after the digest it signed.
+FAKE_GCLOUD = """import json, os, sys
+args = sys.argv[1:]
+with open(os.environ['CALLS'], 'a') as log:
+    log.write(json.dumps(args) + '\\n')
+fail = os.environ.get('FAIL_DIGEST')
+if fail and any(fail in arg for arg in args):
+    sys.exit(9)
+url = [arg for arg in args if arg.startswith('--artifact-url=')]
+print('projects/merglbot-artifacts/occurrences/' + url[0].rsplit(':', 1)[1] if url else '')
+"""
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
     """yaml.SafeLoader that refuses a mapping key written twice and any merge key (``<<``).
 
     Refusing merge keys means every key of a mapping is written in that mapping.
+    Only ``true`` and ``false`` (any of their three letter cases) are booleans, as
+    in YAML 1.2; ``on``, ``yes``, ``no`` and ``off`` stay strings, so the workflow
+    trigger key is the string ``'on'`` and ``on:`` next to ``'on':`` is a duplicate.
     """
+
+    yaml_implicit_resolvers = {
+        first: [(tag, regexp) for tag, regexp in resolvers if tag != 'tag:yaml.org,2002:bool']
+        for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
 
     def construct_mapping(self, node, deep=False):
         if isinstance(node, yaml.MappingNode):
@@ -68,6 +104,10 @@ class UniqueKeyLoader(yaml.SafeLoader):
                     raise AssertionError(f'Duplicate YAML key {key!r} on line {key_node.start_mark.line + 1}')
                 seen.add(key)
         return super().construct_mapping(node, deep=deep)
+
+
+UniqueKeyLoader.add_implicit_resolver(
+    'tag:yaml.org,2002:bool', re.compile(r'\A(?:true|True|TRUE|false|False|FALSE)\Z'), list('tTfF'))
 
 
 def mapping(value, where):
@@ -98,8 +138,22 @@ def named_steps(steps, names):
 
 
 def provenance_references(text):
-    """Return the output names that ``text`` references on ``steps.provenance``."""
-    return {match[3] or match[5] for match in PROVENANCE_REFERENCE.finditer(text)}
+    """Return the output names that expression ``text`` references on ``steps.provenance``.
+
+    A reference without a literal output name, or any ``steps[...]`` index that is
+    not a literal step id (for example one computed by ``format()``), fails,
+    because its target cannot be checked.
+    """
+    for index in STEP_INDEX.finditer(text):
+        if STEP_LITERAL_INDEX.match(text, index.end()) is None:
+            raise AssertionError('Step index without a literal id: ' + text[index.start():index.end() + 20])
+    names = set()
+    for prefix in PROVENANCE_PREFIX.finditer(text):
+        name = PROVENANCE_NAME.match(text, prefix.end())
+        if name is None:
+            raise AssertionError('Reference without a literal output name: ' + text[prefix.start():prefix.end() + 20])
+        names.add(name[1] or name[3])
+    return names
 
 
 def expression(value):
@@ -115,73 +169,139 @@ def expression(value):
     return value
 
 
-def string_values(node):
-    """Yield every string value (not mapping key) of a parsed YAML document."""
+def expressions(node, key=None):
+    """Yield the expressions of a parsed workflow.
+
+    These are the ``${{ }}`` parts of every string value and the whole value of an
+    ``if`` key written without ``${{ }}``. Plain text outside them is not evaluated
+    by GitHub and is not returned.
+    """
     if isinstance(node, str):
-        yield node
+        parts = re.findall(r'\$\{\{(.*?)\}\}', node, re.DOTALL)
+        if key == 'if' and not parts:
+            yield node
+        yield from parts
     elif isinstance(node, dict):
-        for value in node.values():
-            yield from string_values(value)
+        for name, value in node.items():
+            yield from expressions(value, name)
     elif isinstance(node, list):
         for value in node:
-            yield from string_values(value)
+            yield from expressions(value)
+
+
+def output_values(text):
+    """Parse single-line ``key=value`` runner outputs; each key at most once."""
+    values = {}
+    for line in text.splitlines():
+        if '=' not in line:
+            raise AssertionError('Unexpected output line: ' + line)
+        name, value = line.split('=', 1)
+        if name in values:
+            raise AssertionError('Duplicate output ' + name)
+        values[name] = value
+    return values
 
 
 class PlatformAttestationTests(unittest.TestCase):
+    def jobs(self):
+        return mapping(mapping(load_yaml(WORKFLOW.read_text()), 'workflow').get('jobs'), 'jobs')
+
+    def sign(self, digest):
+        """Return the exact gcloud arguments that sign ``digest`` of the fixture image."""
+        return ['beta', 'container', 'binauthz', 'attestations', 'sign-and-create',
+                '--project=merglbot-artifacts', '--artifact-url=' + ATTEST_IMAGE + '@' + digest,
+                '--attestor=' + ATTESTOR, '--keyversion=' + ATTEST_KEY, '--format=value(name)']
+
+    def occurrence(self, digest):
+        return 'projects/merglbot-artifacts/occurrences/' + digest[7:]
+
     def run_step(self, child=CHILD, fail=False):
-        jobs = mapping(mapping(load_yaml(WORKFLOW.read_text()), 'workflow').get('jobs'), 'jobs')
-        [step] = named_steps(mapping(jobs.get('attest'), 'jobs.attest').get('steps'),
-                             ['Create Binary Authorization Attestation'])
+        """Check the parsed attestation step, then run its parsed script.
+
+        The step's ``env`` must bind IMAGE to the registry and image inputs and
+        INDEX_DIGEST and PLATFORM_DIGEST to job build's ``digest`` and
+        ``platform_digest`` outputs, which forward steps ``build`` and ``parity``.
+        The script then runs with fixture values for exactly those bindings.
+        Returns the exit code, the runner outputs and the gcloud calls.
+        """
+        jobs = self.jobs()
+        build_outputs = mapping(mapping(jobs.get('build'), 'jobs.build').get('outputs'), 'jobs.build.outputs')
+        self.assertEqual(build_outputs.get('digest'), '${{ steps.build.outputs.digest }}')
+        self.assertEqual(build_outputs.get('platform_digest'), '${{ steps.parity.outputs.platform_digest }}')
+        attest = mapping(jobs.get('attest'), 'jobs.attest')
+        self.assertIn(attest.get('needs'), ('build', ['build']))
+        for key in ('env', 'defaults', 'continue-on-error'):
+            self.assertNotIn(key, list(attest), 'jobs.attest ' + key)
+        [step] = named_steps(attest.get('steps'), ['Create Binary Authorization Attestation'])
+        self.assertEqual(set(step), {'name', 'id', 'shell', 'env', 'run'})
+        self.assertEqual(step['id'], 'attest')
+        self.assertEqual(step['shell'], 'bash')
+        self.assertEqual(mapping(step['env'], 'attestation env'), ATTEST_ENV)
         script = step['run']
         self.assertIsInstance(script, str)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / 'fake_gcloud.py').write_text(FAKE_GCLOUD)
             stub = root / "gcloud"
-            stub.write_text("""#!/bin/bash
-printf '%s\\n' "$*" >> "$CALLS"
-if [[ "$*" == *"$FAIL_DIGEST"* && -n "$FAIL_DIGEST" ]]; then exit 9; fi
-printf 'projects/merglbot-artifacts/occurrences/test\\n'
-""")
+            stub.write_text('#!/bin/sh\nexec ' + shlex.quote(sys.executable) + ' -B '
+                            + shlex.quote(str(root / 'fake_gcloud.py')) + ' "$@"\n')
             stub.chmod(0o755)
             output = root / "output"
             calls = root / "calls"
-            result = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+            # GitHub runs `shell: bash` as `bash --noprofile --norc -eo pipefail {0}`.
+            result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                capture_output=True, text=True,
                 env={**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"],
-                     "IMAGE": "europe-west1-docker.pkg.dev/merglbot-artifacts/platform/test",
+                     "IMAGE": ATTEST_IMAGE,
                      "INDEX_DIGEST": INDEX, "PLATFORM_DIGEST": child,
                      "FAIL_DIGEST": child if fail else "", "CALLS": str(calls),
                      "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(root / "summary")})
-            return result.returncode, output.read_text() if output.exists() else "", calls.read_text() if calls.exists() else ""
+            values = output_values(output.read_text()) if output.exists() else {}
+            logged = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+            return result.returncode, values, logged
 
     def test_signs_index_and_verified_child_and_exports_both(self):
         code, output, calls = self.run_step()
         self.assertEqual(code, 0)
-        self.assertEqual(calls.count("sign-and-create"), 2)
-        self.assertIn(INDEX, calls)
-        self.assertIn(CHILD, calls)
-        self.assertIn("platform_attestation_id=projects/", output)
-        self.assertIn("attestation_id=projects/", output)
+        self.assertEqual(calls, [self.sign(INDEX), self.sign(CHILD)])
+        self.assertEqual(output, {'attestation_id': self.occurrence(INDEX),
+                                  'platform_attestation_id': self.occurrence(CHILD)})
 
     def test_child_failure_fails_job_without_list_fallback(self):
         code, output, calls = self.run_step(fail=True)
         self.assertEqual(code, 9)
-        self.assertNotIn("platform_attestation_id=", output)
-        self.assertNotIn("attestations list", calls)
+        self.assertEqual(output, {'attestation_id': self.occurrence(INDEX)})
+        self.assertEqual(calls, [self.sign(INDEX), self.sign(CHILD)])  # no `attestations list`
 
     def test_missing_child_refuses_before_any_signing(self):
-        code, _, calls = self.run_step(child="")
+        code, output, calls = self.run_step(child="")
         self.assertNotEqual(code, 0)
-        self.assertEqual(calls, "")
+        self.assertEqual(output, {})
+        self.assertEqual(calls, [])
 
     def test_single_manifest_is_signed_once_but_exports_both(self):
         code, output, calls = self.run_step(child=INDEX)
         self.assertEqual(code, 0)
-        self.assertEqual(calls.count("sign-and-create"), 1)
-        self.assertIn("platform_attestation_id=projects/", output)
+        self.assertEqual(calls, [self.sign(INDEX)])
+        self.assertEqual(output, {'attestation_id': self.occurrence(INDEX),
+                                  'platform_attestation_id': self.occurrence(INDEX)})
+
+    def test_attestation_ids_and_digests_are_exported(self):
+        jobs = self.jobs()
+        self.assertEqual(mapping(mapping(jobs.get('attest'), 'jobs.attest').get('outputs'), 'jobs.attest.outputs'),
+                         {'attestation_id': '${{ steps.attest.outputs.attestation_id }}',
+                          'platform_attestation_id': '${{ steps.attest.outputs.platform_attestation_id }}'})
+        workflow = mapping(load_yaml(WORKFLOW.read_text()), 'workflow')
+        call = mapping(mapping(workflow.get('on'), 'on').get('workflow_call'), 'on.workflow_call')
+        outputs = mapping(call.get('outputs'), 'on.workflow_call.outputs')
+        for name, value in (('attestation_id', '${{ jobs.attest.outputs.attestation_id }}'),
+                            ('platform_attestation_id', '${{ jobs.attest.outputs.platform_attestation_id }}'),
+                            ('image_digest', '${{ jobs.build.outputs.digest }}'),
+                            ('platform_digest', '${{ jobs.build.outputs.platform_digest }}')):
+            self.assertEqual(mapping(outputs.get(name), 'workflow_call output ' + name).get('value'), value, name)
 
     def test_child_is_exported_from_successful_scan_parity(self):
-        jobs = mapping(mapping(load_yaml(WORKFLOW.read_text()), 'workflow').get('jobs'), 'jobs')
-        build = mapping(jobs.get('build'), 'jobs.build')
+        build = mapping(self.jobs().get('build'), 'jobs.build')
         expected = "${{ steps.parity.outputs.platform_digest }}"
         self.assertEqual(mapping(build.get('outputs'), 'jobs.build.outputs').get('platform_digest'), expected)
         [step] = named_steps(build.get('steps'), ['Generate SLSA Provenance'])
@@ -222,8 +342,8 @@ class PlatformProvenanceTests(unittest.TestCase):
 
         The three steps are the last steps of job build, after the steps with id
         ``build`` and ``parity`` that feed them. Each has exactly the expected
-        keys and the guard; neither the workflow nor the job adds ``env``,
-        ``defaults`` or ``continue-on-error``.
+        keys and the guard. The workflow adds no ``env`` or ``defaults``; job build
+        adds no ``env``, ``defaults`` or ``continue-on-error``.
         """
         workflow = self.mapping(load_yaml(WORKFLOW.read_text()), 'workflow')
         build = self.mapping(self.mapping(workflow.get('jobs'), 'jobs').get('build'), 'jobs.build')
@@ -304,18 +424,17 @@ class PlatformProvenanceTests(unittest.TestCase):
         job_outputs = self.mapping(build.get('outputs'), 'jobs.build.outputs')
         for name in ('provenance', 'platform_provenance'):
             self.assertEqual(job_outputs.get(name), '${{ steps.provenance.outputs.' + name + ' }}')
-        # PyYAML reads a bare `on:` key as the boolean True; a quoted "on" stays a string.
-        call = self.mapping(self.mapping(workflow.get(True, workflow.get('on')), 'on').get('workflow_call'),
-                            'on.workflow_call')
+        call = self.mapping(self.mapping(workflow.get('on'), 'on').get('workflow_call'), 'on.workflow_call')
         declared = self.mapping(call.get('inputs'), 'on.workflow_call.inputs')
-        for name in ('push', 'registry', 'image_name', 'context', 'dockerfile'):
-            self.assertIn(name, declared, 'workflow_call input ' + name)
+        for name, kind in (('push', 'boolean'), ('registry', 'string'), ('image_name', 'string'),
+                           ('context', 'string'), ('dockerfile', 'string')):
+            self.assertEqual(self.mapping(declared.get(name), 'workflow_call input ' + name).get('type'), kind, name)
         call_outputs = self.mapping(call.get('outputs'), 'on.workflow_call.outputs')
         for name, job_output in (('slsa_provenance', 'provenance'), ('platform_provenance', 'platform_provenance')):
             self.assertEqual(self.mapping(call_outputs.get(name), 'workflow_call output ' + name).get('value'),
                              '${{ jobs.build.outputs.' + job_output + ' }}')
         referenced = set()
-        for text in string_values(workflow):
+        for text in expressions(workflow):
             referenced.update(provenance_references(text))
         self.assertEqual(referenced, PROVENANCE_OUTPUTS)
         action, script, bindings = self.action_step(inputs)
@@ -458,13 +577,50 @@ class WorkflowYamlReaderTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'merge key on line 3'):
             load_yaml('base: &base {env: {A: b}}\nstep:\n  <<: *base\n  uses: org/action@v1\n')
 
-    def test_references_in_every_spelling_and_only_in_values(self):
+    def test_references_in_every_spelling(self):
         self.assertEqual(provenance_references(
-            "${{ steps.provenance.outputs.a }} ${{ steps['provenance']['outputs']['b'] }} "
-            '${{ steps[ "provenance" ].outputs[ "c" ] }} ${{ STEPS.Provenance.Outputs.d }} '
-            '${{ xsteps.provenance.outputs.e }}'), {'a', 'b', 'c', 'd'})
-        document = load_yaml('steps.provenance.outputs.key: [x, "steps.provenance.outputs.value"]\n')
-        self.assertEqual(list(string_values(document)), ['x', 'steps.provenance.outputs.value'])
+            "steps.provenance.outputs.a || steps['provenance']['outputs']['b'] || "
+            'steps[ "provenance" ].outputs[ "c" ] || STEPS.Provenance.Outputs.d || '
+            "steps.provenance.outputs [ 'e' ] || steps . provenance . outputs . f || "
+            'xsteps.provenance.outputs.g || steps.provenance_v2.outputs.h'), {'a', 'b', 'c', 'd', 'e', 'f'})
+        with self.assertRaisesRegex(AssertionError, 'without a literal output name'):
+            provenance_references("steps.provenance.outputs[format('{0}', 'x')]")
+        with self.assertRaisesRegex(AssertionError, 'without a literal id'):
+            provenance_references("steps[format('{0}', 'provenance')].outputs.bogus")
+        self.assertEqual(provenance_references("steps['build'].outputs.digest"), set())
+
+    def test_helpers_fail_with_assertions(self):
+        with self.assertRaisesRegex(AssertionError, 'jobs must be a mapping'):
+            mapping(['x'], 'jobs')
+        with self.assertRaisesRegex(AssertionError, 'steps must be a list'):
+            named_steps({'name': 'Setup'}, ['Setup'])
+        with self.assertRaises(yaml.constructor.ConstructorError):
+            load_yaml('? [a]\n: b\n')  # unhashable key: SafeLoader refuses it
+
+    def test_expressions_are_braced_parts_and_bare_if_values(self):
+        document = load_yaml(textwrap.dedent("""\
+            description: plain steps.provenance.outputs.example text
+            steps:
+              - if: steps.a.outputs.b != ''
+                run: echo "${{ steps.c.outputs.d }}" ${{ e }}
+              - if: ${{ f }}
+            """))
+        self.assertEqual([part.strip() for part in expressions(document)],
+                         ["steps.a.outputs.b != ''", 'steps.c.outputs.d', 'e', 'f'])
+
+    def test_only_true_and_false_are_booleans(self):
+        document = load_yaml('on: a\nyes: b\nOFF: c\ntrue: d\nflag: False\n')
+        self.assertEqual(document, {'on': 'a', 'yes': 'b', 'OFF': 'c', True: 'd', 'flag': False})
+        with self.assertRaisesRegex(AssertionError, "Duplicate YAML key 'on'"):
+            load_yaml("on: a\n'on': b\n")
+        self.assertEqual(yaml.safe_load('on: a\n'), {True: 'a'})  # the stock loader is unchanged
+
+    def test_output_lines_are_exact_keys(self):
+        self.assertEqual(output_values('a=1\nb=x=y\n'), {'a': '1', 'b': 'x=y'})
+        with self.assertRaisesRegex(AssertionError, 'Duplicate output a'):
+            output_values('a=1\na=2\n')
+        with self.assertRaisesRegex(AssertionError, 'Unexpected output line'):
+            output_values('a\n')
 
     def test_if_expression_wrapper_is_optional(self):
         for spelling in ("a || b != ''", "${{ a || b != '' }}", "${{a || b != ''}}"):
