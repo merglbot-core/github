@@ -1,10 +1,10 @@
 # Container provenance workflow wiring
 
 The separate source component landed in github#1012 at
-`e6b0b8864f92b1453278250ae773d331c7a81165`. The reusable build workflow now
-references the immutable source at `5b04c8ec5aa54c1c00f4b1af7f193761294e5872`
-(github#1111; `action.yml` and `generate.py` are byte-identical to the landed
-commit, so both witnesses are unchanged), explicitly selects Python 3.11, and uploads
+`e6b0b8864f92b1453278250ae773d331c7a81165`. Since github#1111 the reusable
+build workflow pins the action to a full commit SHA whose `action.yml` and
+`generate.py` are byte-identical to the landed commit (the binding test checks
+this for whatever commit the workflow pins), explicitly selects Python 3.11, and uploads
 only the generated temporary paths returned by the action. Existing workflow
 outputs retain their names. A pushing build still validates a missing digest;
 a non-pushing build without a manifest skips generation and upload.
@@ -23,8 +23,8 @@ wrapper and no text around it); expressions are compared as exact text. Neither 
 nor `jobs.build` may add `env` or `defaults`, and `jobs.build` may not add
 `continue-on-error`. Setup pins `actions/setup-python` to a full
 commit SHA with only `python-version: '3.11'`. Generation has
-`id: provenance`, uses exactly the test's single pin literal
-`PROVENANCE_SOURCE` of `merglbot-core/github/actions/container-provenance`, and
+`id: provenance`, uses `merglbot-core/github/actions/container-provenance` at
+a full commit SHA (the pin), and
 passes exactly the inputs `action.yml` declares, each bound to a known workflow
 expression. Upload pins `actions/upload-artifact` to a full commit SHA, names
 the artifact `slsa-provenance`, and its `path` lines are exactly the
@@ -52,11 +52,22 @@ parsed `run` script with fixture values for those bindings against a fake
 gcloud, compare each call's arguments exactly (project, `IMAGE@digest`,
 attestor, key version, format) and require `attestation_id` to name the index
 attestation and `platform_attestation_id` the platform one. The local `action.yml` and
-`generate.py` must match the exact SHA-256 witnesses read from the pinned source
-commit; the witnesses cover only these two files. For a future pin bump, first
-re-read the new landed commit, then update the workflow pin,
-`PROVENANCE_SOURCE` and both witnesses together; rerun the binding and action
-tests. Tests do not fetch code or call git.
+`generate.py` and those of the commit the workflow pins must match the exact
+SHA-256 witnesses of the action as landed in github#1012; the witnesses cover
+only these two files. The test reads the pinned commit with git in the
+repository under test, which must be the top level of a git repository:
+`git cat-file --batch-check` (with `--no-lazy-fetch` where git has it, 2.44 and
+later, so a partial clone reports a missing pin) decides whether the commit is
+present. Only when it is missing the test fetches it from origin without
+writing `FETCH_HEAD`, at depth 1 in a shallow checkout, as in CI, and with
+history in a full clone. The pin must name a commit. Its action directory may
+hold only `README.md`, `action.yml` and `generate.py`, each a blob with mode
+100644 or 100755; a name outside that list fails before anything is read. git
+runs without the repository-local variables that choose a repository and with
+replacement refs ignored; fetched files are only hashed, never run. A pin bump
+to a commit with the same action content, a Dependabot bump included, needs no
+test change; a change of the action's content updates both witnesses in the
+same PR.
 
 The action emits canonical bare SHA-256 subjects with caller-bound metadata.
 It does not establish a SLSA assurance level, cryptographic signature, runtime

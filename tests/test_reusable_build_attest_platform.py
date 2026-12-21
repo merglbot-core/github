@@ -1,8 +1,11 @@
-"""Bind the reusable build workflow's attestation and provenance wiring offline.
+"""Bind the reusable build workflow's attestation and provenance wiring without the cloud.
 
 The attestation script runs against a fake gcloud and the provenance action's
-script against fixture values; nothing calls the cloud, fetches code or runs git.
+script against fixture values; no cloud service is called. git reads the action
+files of the commit the workflow pins, fetching that commit from origin when the
+checkout lacks it; those files are only hashed, never run.
 """
+import functools
 import os
 import hashlib
 import json
@@ -14,21 +17,26 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 import yaml
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/reusable-build-attest.yml"
 INDEX = "sha256:" + "a" * 64
 CHILD = "sha256:" + "b" * 64
-PROVENANCE_SOURCE = "5b04c8ec5aa54c1c00f4b1af7f193761294e5872"
-# SHA-256 of action.yml and generate.py, read from the landed source commit
-# PROVENANCE_SOURCE, not from the worktree under test. They cover only these
-# two files, not the rest of the action directory. A pin bump must re-read the
-# new commit and update PROVENANCE_SOURCE and both witnesses together.
+REPOSITORY = WORKFLOW.parents[2]
+# SHA-256 of action.yml and generate.py as landed in github#1012 (commit
+# e6b0b8864f92b1453278250ae773d331c7a81165) and unchanged since. The local action
+# and the commit the workflow pins must both carry these bytes, so a pin bump to
+# a commit with the same action content needs no test change; a change of the
+# action's content updates both witnesses in the same PR.
 PROVENANCE_SOURCE_SHA256 = {
     'action.yml': '82e696ee27a248308a1927e838c2858b4389a4cd28f898f829e2f03ec2edbb15',
     'generate.py': '2e5364f9176ed2d642ce420a16f35f8ed9acfae5d87e3064fb8e71dbe3789a72',
 }
-PROVENANCE_ACTION = 'merglbot-core/github/actions/container-provenance@' + PROVENANCE_SOURCE
+PROVENANCE_REF = 'merglbot-core/github/actions/container-provenance'
+PROVENANCE_DIR = 'actions/container-provenance'
+PROVENANCE_USES = re.compile(re.escape(PROVENANCE_REF) + r'@([0-9a-f]{40})')
+PROVENANCE_FILES = frozenset({'README.md', 'action.yml', 'generate.py'})
 PROVENANCE_GUARD = "inputs.push || steps.build.outputs.digest != ''"
 PROVENANCE_STEPS = ('Set up Python for provenance', 'Generate SLSA Provenance', 'Upload SLSA Provenance')
 PROVENANCE_INPUTS = {'candidate-digest', 'platform-digest', 'registry', 'image-name', 'context', 'dockerfile'}
@@ -202,6 +210,129 @@ def output_values(text):
     return values
 
 
+@functools.lru_cache(maxsize=None)
+def local_env_vars():
+    """Names of the repository-local git variables (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, ...)."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith('GIT_')}
+    try:
+        result = subprocess.run(['git', 'rev-parse', '--local-env-vars'], capture_output=True, text=True,
+                                timeout=30, env=env, cwd=tempfile.gettempdir(), stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise AssertionError('git rev-parse --local-env-vars did not run: ' + type(error).__name__) from None
+    if result.returncode != 0 or not result.stdout.split():
+        raise AssertionError('git rev-parse --local-env-vars failed: ' + result.stderr.strip()[-300:])
+    return frozenset(result.stdout.split())
+
+
+# Repository-local variables that carry configuration (for example a proxy or CA
+# setting needed to reach origin) rather than choose a repository; they are kept.
+CONFIG_VARIABLES = frozenset({'GIT_CONFIG', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT'})
+
+
+def git(root, *args, stdin=None):
+    """Run git in ``root`` without the variables that choose a repository.
+
+    The repository-local variables of ``git rev-parse --local-env-vars`` other
+    than the configuration ones are removed, so git finds the repository from
+    ``root``. Replacement refs are ignored, so git reads the objects a commit
+    really names, and git does not prompt on the terminal. Standard input is
+    ``stdin`` or empty; a missing git or a timeout fails as an assertion.
+    """
+    drop = local_env_vars() - CONFIG_VARIABLES
+    env = {name: value for name, value in os.environ.items() if name not in drop}
+    env.update(GIT_TERMINAL_PROMPT='0', GIT_NO_REPLACE_OBJECTS='1')
+    feed = {'input': stdin} if stdin is not None else {'stdin': subprocess.DEVNULL}
+    try:
+        return subprocess.run(['git', '-C', str(root), *args], capture_output=True, timeout=120, env=env, **feed)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise AssertionError('git ' + ' '.join(args) + ' did not run: ' + type(error).__name__) from None
+
+
+def git_failure(result, what):
+    return AssertionError(what + ' failed: ' + result.stderr.decode(errors='replace').strip()[-300:])
+
+
+@functools.lru_cache(maxsize=None)
+def no_lazy_fetch():
+    """``['--no-lazy-fetch']`` when this git has the option (2.44 and later), else ``[]``."""
+    probe = git(tempfile.gettempdir(), '--no-lazy-fetch', 'version')
+    return ['--no-lazy-fetch'] if probe.returncode == 0 else []
+
+
+def object_type(root, pin):
+    """Return ``'missing'`` or the type of object ``pin``; any other git failure fails.
+
+    Where git has ``--no-lazy-fetch``, a partial clone reports a missing pin
+    instead of fetching it lazily from its promisor remote; an older git may
+    fetch it there lazily.
+    """
+    result = git(root, *no_lazy_fetch(), 'cat-file', '--batch-check', stdin=pin.encode() + b'\n')
+    if result.returncode != 0:
+        raise git_failure(result, 'git cat-file --batch-check')
+    line = result.stdout.decode(errors='replace').strip()
+    if line == pin + ' missing':
+        return 'missing'
+    fields = line.split()
+    if len(fields) != 3 or fields[0] != pin:
+        raise AssertionError('Unexpected git cat-file output: ' + line)
+    return fields[1]
+
+
+@functools.lru_cache(maxsize=None)
+def pinned_action_files(root, pin):
+    """Map every file of the action directory at commit ``pin`` to its SHA-256.
+
+    ``root`` must be the top level of a git repository. Only when git reports
+    the pin missing, the commit is fetched from origin without writing
+    FETCH_HEAD: at depth 1 in a shallow repository (a CI checkout), which
+    transfers that commit's snapshot without its history, and with history in a
+    full clone, so the clone stays complete. The pin must name a commit. Every
+    entry of its action directory, subdirectories included, must have an
+    allow-listed name, checked before anything is read, and be a blob with mode
+    100644 or 100755, so a subdirectory (even an empty one), symlink or
+    submodule fails.
+    """
+    top = git(root, 'rev-parse', '--show-cdup', '--is-shallow-repository')
+    if top.returncode != 0:
+        raise git_failure(top, 'git rev-parse')
+    cdup, shallow = (top.stdout.split(b'\n') + [b'', b''])[:2]
+    if cdup or shallow not in (b'true', b'false'):
+        raise AssertionError(f'{root} is not the top level of a git repository')
+    kind = object_type(root, pin)
+    if kind == 'missing':
+        depth = ['--depth=1'] if shallow == b'true' else []
+        fetched = git(root, 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', *depth, 'origin', pin)
+        if fetched.returncode != 0:
+            raise git_failure(fetched, 'Fetching the pinned provenance commit ' + pin)
+        kind = object_type(root, pin)
+    if kind != 'commit':
+        raise AssertionError(f'Provenance pin {pin} must name a commit, not {kind}')
+    listing = git(root, 'ls-tree', '-r', '-t', '-z', pin + ':' + PROVENANCE_DIR)
+    if listing.returncode != 0:
+        raise git_failure(listing, f'Reading {PROVENANCE_DIR} at {pin}')
+    files = {}
+    for entry in filter(None, listing.stdout.split(b'\0')):
+        meta, path = entry.split(b'\t', 1)
+        mode, kind, object_id = meta.decode().split()
+        name = path.decode(errors='replace')
+        if name not in PROVENANCE_FILES:
+            raise AssertionError(f'Pinned action holds {name} outside the allow-list')
+        if kind != 'blob' or mode not in ('100644', '100755'):
+            raise AssertionError(f'Pinned action entry {name} is a {kind} with mode {mode}')
+        blob = git(root, 'cat-file', 'blob', object_id)
+        if blob.returncode != 0:
+            raise git_failure(blob, 'git cat-file blob')
+        files[name] = hashlib.sha256(blob.stdout).hexdigest()
+    return files
+
+
+def assert_pinned_witnesses(files):
+    """Fail unless the pinned ``files`` carry both witnessed files."""
+    for name, expected in PROVENANCE_SOURCE_SHA256.items():
+        if files.get(name) != expected:
+            raise AssertionError(f'Pinned commit {name} does not carry the witnessed bytes')
+
+
 class PlatformAttestationTests(unittest.TestCase):
     def jobs(self):
         return mapping(mapping(load_yaml(WORKFLOW.read_text()), 'workflow').get('jobs'), 'jobs')
@@ -365,6 +496,18 @@ class PlatformProvenanceTests(unittest.TestCase):
             self.assertEqual(expression(step['if']), PROVENANCE_GUARD, step['name'])
         return (workflow, build, *steps)
 
+    def pin(self):
+        """Return the commit the Generate step pins, parsed from its ``uses``."""
+        step = self.workflow_steps()[3]
+        uses = step.get('uses')
+        self.assertIsInstance(uses, str)
+        match = PROVENANCE_USES.fullmatch(uses)
+        self.assertIsNotNone(match, 'Generate SLSA Provenance must use the action at a full commit SHA: ' + uses)
+        return match[1]
+
+    def test_pinned_commit_carries_the_witnessed_action(self):
+        assert_pinned_witnesses(pinned_action_files(REPOSITORY, self.pin()))
+
     def action_step(self, inputs):
         """Check the witnessed local action; return its directory, script and env bindings."""
         action = WORKFLOW.parents[2] / 'actions/container-provenance'
@@ -404,7 +547,7 @@ class PlatformProvenanceTests(unittest.TestCase):
         """Resolve parsed workflow bindings, then execute the composite action's shell."""
         workflow, build, _, step, _ = self.workflow_steps()
         self.assertEqual(step.get('id'), 'provenance')
-        self.assertEqual(step.get('uses'), PROVENANCE_ACTION)
+        self.pin()
         self.assertNotIn('run', step)
         values = {
             '${{ steps.build.outputs.digest }}': candidate,
@@ -526,7 +669,7 @@ class PlatformProvenanceTests(unittest.TestCase):
 
 
 class WorkflowYamlReaderTests(unittest.TestCase):
-    PIN = 'org/action@' + PROVENANCE_SOURCE
+    PIN = 'org/action@' + '0123456789' * 4
 
     def steps(self, body):
         return load_yaml('steps:\n' + textwrap.dedent(body))['steps']
@@ -641,6 +784,185 @@ class WorkflowYamlReaderTests(unittest.TestCase):
         for names in (['Setup', 'Generate'], ['Generate', 'Other']):
             with self.subTest(names=names), self.assertRaisesRegex(AssertionError, 'consecutive and in this order'):
                 named_steps(steps, names)
+
+
+class PinnedCommitTests(unittest.TestCase):
+    """Read pins of throwaway repositories with the helpers the binding test uses."""
+
+    FILES = {'README.md': b'# fixture action\n', 'action.yml': b'name: fixture\n',
+             'generate.py': b'print("fixture")\n'}
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.addCleanup(pinned_action_files.cache_clear)
+        # No inherited git variable and no user, system or XDG git configuration reaches the
+        # fixtures; the fixture action files get their own witnesses.
+        scrubbed = {name: value for name, value in os.environ.items() if not name.startswith('GIT_')}
+        scrubbed.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM='1',
+                        HOME=home.name, XDG_CONFIG_HOME=home.name)
+        witnesses = {name: hashlib.sha256(data).hexdigest() for name, data in self.FILES.items()
+                     if name in PROVENANCE_SOURCE_SHA256}
+        for patch in (mock.patch.dict(os.environ, scrubbed, clear=True),
+                      mock.patch.dict(PROVENANCE_SOURCE_SHA256, witnesses)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.git('init', '--quiet', '--template=')
+
+    def git(self, *args, root=None):
+        result = git(root or self.root, '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
+                     *args)
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+        return result.stdout.decode().strip()
+
+    def commit(self, files, links=()):
+        """Make the action directory hold exactly ``files`` (and symlinks), commit, return the SHA."""
+        self.git('rm', '-r', '-q', '--ignore-unmatch', PROVENANCE_DIR)
+        action = self.root / PROVENANCE_DIR
+        for name, data in files.items():
+            (action / name).parent.mkdir(parents=True, exist_ok=True)
+            (action / name).write_bytes(data)
+        for name, target in links:
+            action.mkdir(parents=True, exist_ok=True)
+            os.symlink(target, action / name)
+        self.git('add', '--all')
+        self.git('commit', '--quiet', '--allow-empty', '-m', 'fixture')
+        return self.git('rev-parse', 'HEAD')
+
+    def check(self, pin, root=None):
+        assert_pinned_witnesses(pinned_action_files(root or self.root, pin))
+
+    def test_bump_to_a_commit_with_the_same_action_passes(self):
+        first = self.commit(self.FILES)
+        (self.root / 'other.txt').write_text('unrelated change')
+        second = self.commit(self.FILES)
+        self.assertNotEqual(first, second)
+        for pin in (first, second):
+            self.check(pin)
+
+    def test_other_content_or_another_entry_fails(self):
+        files = self.FILES
+        cases = [('changed generate.py', {**files, 'generate.py': files['generate.py'] + b'\n'},
+                  'generate.py does not carry the witnessed bytes'),
+                 ('missing action.yml', {name: data for name, data in files.items() if name != 'action.yml'},
+                  'action.yml does not carry the witnessed bytes'),
+                 ('extra file', {**files, 'helper.py': b''}, 'helper.py outside the allow-list'),
+                 ('nested file', {**files, 'lib/helper.py': b''}, 'lib outside the allow-list'),
+                 ('no action directory', {}, 'Reading actions/container-provenance at')]
+        for case, content, error in cases:
+            with self.subTest(case=case):
+                pin = self.commit(content)
+                with self.assertRaisesRegex(AssertionError, error):
+                    self.check(pin)
+
+    def test_symlink_or_empty_subdirectory_fails(self):
+        files = {name: data for name, data in self.FILES.items() if name != 'README.md'}
+        linked = self.commit(files, links=[('README.md', 'action.yml')])
+        with self.assertRaisesRegex(AssertionError, 'README.md is a blob with mode 120000'):
+            self.check(linked)
+        clean = self.commit(self.FILES)
+        empty = self.git('hash-object', '-t', 'tree', '-w', '--stdin')
+        action = self.git('ls-tree', clean + ':' + PROVENANCE_DIR) + '\n040000 tree ' + empty + '\tlib\n'
+        tree = git(self.root, 'mktree', stdin=action.encode()).stdout.decode().strip()
+        for name in ('container-provenance', 'actions'):
+            tree = git(self.root, 'mktree', stdin=f'040000 tree {tree}\t{name}\n'.encode()).stdout.decode().strip()
+        crafted = self.git('commit-tree', tree, '-m', 'empty subdirectory')
+        with self.assertRaisesRegex(AssertionError, 'lib outside the allow-list'):
+            self.check(crafted)
+
+    def test_pin_must_name_a_commit(self):
+        pin = self.commit(self.FILES)
+        self.git('tag', '-a', '-m', 'fixture', 'v1', pin)
+        for kind, name in (('tag', self.git('rev-parse', 'v1')), ('tree', self.git('rev-parse', pin + '^{tree}'))):
+            with self.subTest(kind=kind):
+                with self.assertRaisesRegex(AssertionError, 'must name a commit, not ' + kind):
+                    self.check(name)
+
+    def test_replacement_refs_are_ignored(self):
+        pin = self.commit(self.FILES)
+        original = self.git('rev-parse', pin + ':' + PROVENANCE_DIR + '/generate.py')
+        other = git(self.root, 'hash-object', '-w', '--stdin', stdin=b'print("other")\n').stdout.decode().strip()
+        self.git('replace', original, other)
+        # Plain git in the same environment does see the replacement.
+        replaced = subprocess.run(['git', '-C', str(self.root), 'cat-file', 'blob', original], capture_output=True,
+                                  timeout=120, stdin=subprocess.DEVNULL, env=dict(os.environ))
+        self.assertEqual((replaced.returncode, replaced.stdout), (0, b'print("other")\n'))
+        self.check(pin)
+
+    def clone(self, *options):
+        """Return a clone of the fixture repository through file://, made with ``options``."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        target = Path(directory.name) / 'clone'
+        self.git('clone', '--quiet', '--template=', *options, self.root.resolve().as_uri(), str(target),
+                 root=directory.name)
+        return target
+
+    def test_missing_pin_is_fetched_from_origin(self):
+        (self.root / 'first.txt').write_text('first commit')
+        self.commit({})
+        clones = {'true': self.clone('--depth=1'), 'false': self.clone()}
+        # Two commits land in origin after both clones; the pin is the second.
+        (self.root / 'between.txt').write_text('between')
+        between = self.commit({})
+        pin = self.commit(self.FILES)
+        for shallow, clone in clones.items():
+            with self.subTest(shallow=shallow):
+                self.assertEqual(object_type(clone, pin), 'missing')
+                (clone / '.git' / 'FETCH_HEAD').write_bytes(b'sentinel\n')
+                self.check(pin, clone)
+                self.assertEqual(self.git('rev-parse', '--is-shallow-repository', root=clone), shallow)
+                # Depth 1 brings the pin without its parent; a full clone gets the history.
+                self.assertEqual(object_type(clone, between), 'missing' if shallow == 'true' else 'commit')
+                self.assertEqual((clone / '.git' / 'FETCH_HEAD').read_bytes(), b'sentinel\n')
+
+    @unittest.skipUnless(no_lazy_fetch(), 'git before 2.44 has no --no-lazy-fetch')
+    def test_partial_clone_reports_a_missing_pin(self):
+        self.git('config', 'uploadpack.allowFilter', 'true')
+        (self.root / 'first.txt').write_text('first commit')
+        self.commit({})
+        clone = self.clone('--filter=blob:none')
+        pin = self.commit(self.FILES)
+        self.assertEqual(object_type(clone, pin), 'missing')
+        self.check(pin, clone)
+
+    def test_missing_commit_without_origin_fails(self):
+        self.commit(self.FILES)
+        with self.assertRaisesRegex(AssertionError, 'Fetching the pinned provenance commit'):
+            self.check('f' * 40)
+
+    def test_root_must_be_the_top_level(self):
+        pin = self.commit(self.FILES)
+        (self.root / 'sub').mkdir()
+        with self.assertRaisesRegex(AssertionError, 'is not the top level of a git repository'):
+            self.check(pin, self.root / 'sub')
+
+    def test_variables_that_choose_a_repository_are_removed(self):
+        pin = self.commit(self.FILES)
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        self.git('init', '--quiet', '--template=', root=other.name)
+        variables = {'GIT_DIR': str(Path(other.name) / '.git'), 'GIT_WORK_TREE': other.name,
+                     'GIT_OBJECT_DIRECTORY': str(Path(other.name) / '.git' / 'objects')}
+        with mock.patch.dict(os.environ, variables):
+            self.check(pin)
+        self.assertLessEqual(set(variables), local_env_vars())
+
+    def test_command_line_configuration_is_kept(self):
+        config = {'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'fixture.kept', 'GIT_CONFIG_VALUE_0': 'yes'}
+        with mock.patch.dict(os.environ, config):
+            self.assertEqual(self.git('config', 'fixture.kept'), 'yes')
+
+    def test_uses_must_be_the_action_at_a_full_commit_sha(self):
+        sha = 'abcdef0123' * 4
+        self.assertEqual(PROVENANCE_USES.fullmatch(PROVENANCE_REF + '@' + sha)[1], sha)
+        for uses in (PROVENANCE_REF + '@v1', PROVENANCE_REF + '@' + sha.upper(), PROVENANCE_REF + '@' + sha[:39],
+                     'other/github/actions/container-provenance@' + sha, PROVENANCE_REF + '@' + sha + ' '):
+            with self.subTest(uses=uses):
+                self.assertIsNone(PROVENANCE_USES.fullmatch(uses))
 
 
 if __name__ == "__main__":
