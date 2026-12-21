@@ -16,7 +16,7 @@ COPY . .
 RUN npm run build
 
 # Production stage
-FROM nginx:1.29-alpine
+FROM nginx:1.31-alpine
 
 # Install curl for health checks, gettext for envsubst, and su-exec for privilege dropping
 RUN apk add --no-cache curl gettext su-exec
