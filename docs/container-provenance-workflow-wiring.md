@@ -60,11 +60,13 @@ repository under test, which must be the top level of a git repository:
 later, so a partial clone reports a missing pin) decides whether the commit is
 present. Only when it is missing the test fetches it from origin without
 writing `FETCH_HEAD`, at depth 1 in a shallow checkout, as in CI, and with
-history in a full clone. The pin must name a commit. Its action directory may
-hold only `README.md`, `action.yml` and `generate.py`, each a blob with mode
-100644 or 100755; a name outside that list fails before anything is read. git
-runs without the repository-local variables that choose a repository and with
-replacement refs ignored; fetched files are only hashed, never run. A pin bump
+history in a full clone. The pin must name a commit whose action directory is
+a tree, not a submodule, and holds only `README.md`, `action.yml` and
+`generate.py`, each a blob with mode 100644 or 100755; every name, type and mode
+is checked before any content is read. In a partial clone git may fetch the
+commit's missing trees and blobs from its promisor remote while they are read.
+git runs without the repository-local variables that choose a repository and
+with replacement refs ignored; fetched files are only hashed, never run. A pin bump
 to a commit with the same action content, a Dependabot bump included, needs no
 test change; a change of the action's content updates both witnesses in the
 same PR.

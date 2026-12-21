@@ -1,9 +1,11 @@
 """Bind the reusable build workflow's attestation and provenance wiring without the cloud.
 
 The attestation script runs against a fake gcloud and the provenance action's
-script against fixture values; no cloud service is called. git reads the action
-files of the commit the workflow pins, fetching that commit from origin when the
-checkout lacks it; those files are only hashed, never run.
+script against fixture values; no cloud API is called. git reads the action
+files of the commit the workflow pins, which are only hashed, never run. The
+only network access is git fetching objects that are missing: the pinned commit
+from origin when the checkout lacks it, and in a partial clone the commit's
+trees and blobs from its promisor remote.
 """
 import functools
 import os
@@ -286,11 +288,12 @@ def pinned_action_files(root, pin):
     the pin missing, the commit is fetched from origin without writing
     FETCH_HEAD: at depth 1 in a shallow repository (a CI checkout), which
     transfers that commit's snapshot without its history, and with history in a
-    full clone, so the clone stays complete. The pin must name a commit. Every
-    entry of its action directory, subdirectories included, must have an
-    allow-listed name, checked before anything is read, and be a blob with mode
-    100644 or 100755, so a subdirectory (even an empty one), symlink or
-    submodule fails.
+    full clone, so the clone stays complete. The pin must name a commit whose
+    action directory is a tree (not a submodule). Every entry of that tree,
+    subdirectories included, must have an allow-listed name and be a blob with
+    mode 100644 or 100755, all checked before any content is read, so a
+    subdirectory (even an empty one), symlink or submodule fails. In a partial
+    clone git may fetch the commit's missing trees and blobs while they are read.
     """
     top = git(root, 'rev-parse', '--show-cdup', '--is-shallow-repository')
     if top.returncode != 0:
@@ -307,23 +310,35 @@ def pinned_action_files(root, pin):
         kind = object_type(root, pin)
     if kind != 'commit':
         raise AssertionError(f'Provenance pin {pin} must name a commit, not {kind}')
-    listing = git(root, 'ls-tree', '-r', '-t', '-z', pin + ':' + PROVENANCE_DIR)
-    if listing.returncode != 0:
-        raise git_failure(listing, f'Reading {PROVENANCE_DIR} at {pin}')
-    files = {}
-    for entry in filter(None, listing.stdout.split(b'\0')):
-        meta, path = entry.split(b'\t', 1)
-        mode, kind, object_id = meta.decode().split()
-        name = path.decode(errors='replace')
+    directory = tree_entries(root, ['ls-tree', '-z', pin, '--', PROVENANCE_DIR], f'Reading {PROVENANCE_DIR} at {pin}')
+    if [(mode, kind, path) for mode, kind, _, path in directory] != [('040000', 'tree', PROVENANCE_DIR)]:
+        raise AssertionError(f'{PROVENANCE_DIR} at {pin} must be a directory, found {directory}')
+    entries = tree_entries(root, ['ls-tree', '-r', '-t', '-z', directory[0][2]], f'Listing {PROVENANCE_DIR} at {pin}')
+    # Every name, type and mode is checked before any content is read.
+    for mode, kind, _, name in entries:
         if name not in PROVENANCE_FILES:
             raise AssertionError(f'Pinned action holds {name} outside the allow-list')
         if kind != 'blob' or mode not in ('100644', '100755'):
             raise AssertionError(f'Pinned action entry {name} is a {kind} with mode {mode}')
+    files = {}
+    for _, _, object_id, name in entries:
         blob = git(root, 'cat-file', 'blob', object_id)
         if blob.returncode != 0:
             raise git_failure(blob, 'git cat-file blob')
         files[name] = hashlib.sha256(blob.stdout).hexdigest()
     return files
+
+
+def tree_entries(root, args, what):
+    """Run ``git ls-tree -z`` and return its ``(mode, type, object, path)`` entries."""
+    listing = git(root, *args)
+    if listing.returncode != 0:
+        raise git_failure(listing, what)
+    entries = []
+    for entry in filter(None, listing.stdout.split(b'\0')):
+        meta, path = entry.split(b'\t', 1)
+        entries.append((*meta.decode().split(), path.decode(errors='replace')))
+    return entries
 
 
 def assert_pinned_witnesses(files):
@@ -851,7 +866,7 @@ class PinnedCommitTests(unittest.TestCase):
                   'action.yml does not carry the witnessed bytes'),
                  ('extra file', {**files, 'helper.py': b''}, 'helper.py outside the allow-list'),
                  ('nested file', {**files, 'lib/helper.py': b''}, 'lib outside the allow-list'),
-                 ('no action directory', {}, 'Reading actions/container-provenance at')]
+                 ('no action directory', {}, 'actions/container-provenance at [0-9a-f]{40} must be a directory')]
         for case, content, error in cases:
             with self.subTest(case=case):
                 pin = self.commit(content)
@@ -872,6 +887,27 @@ class PinnedCommitTests(unittest.TestCase):
         crafted = self.git('commit-tree', tree, '-m', 'empty subdirectory')
         with self.assertRaisesRegex(AssertionError, 'lib outside the allow-list'):
             self.check(crafted)
+
+    def test_submodule_in_place_of_the_action_directory_fails(self):
+        # A gitlink whose target commit exists locally must not be read as the directory.
+        target = self.commit(self.FILES)
+        actions = git(self.root, 'mktree', stdin=f'160000 commit {target}\tcontainer-provenance\n'.encode())
+        top = git(self.root, 'mktree', stdin=f'040000 tree {actions.stdout.decode().strip()}\tactions\n'.encode())
+        gitlink = self.git('commit-tree', top.stdout.decode().strip(), '-m', 'gitlink')
+        with self.assertRaisesRegex(AssertionError, 'must be a directory'):
+            self.check(gitlink)
+
+    def test_entries_are_all_checked_before_any_content_is_read(self):
+        pin = self.commit({**self.FILES, 'helper.py': b''})
+        reads = []
+        real = git
+        def recording(root, *args, **kwargs):
+            reads.append(args[:2])
+            return real(root, *args, **kwargs)
+        with mock.patch.object(sys.modules[__name__], 'git', recording):
+            with self.assertRaisesRegex(AssertionError, 'helper.py outside the allow-list'):
+                pinned_action_files(self.root, pin)
+        self.assertNotIn(('cat-file', 'blob'), reads)
 
     def test_pin_must_name_a_commit(self):
         pin = self.commit(self.FILES)
