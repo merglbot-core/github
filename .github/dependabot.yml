@@ -28,8 +28,12 @@ updates:
         update-types:
           - "minor"
           - "patch"
+  # npm lane targets /dashboard on purpose (merglbot-core/github#1118): the repository
+  # root has no package.json, so the former directory "/" matched no manifest and the
+  # lane opened no PRs. dashboard/package.json and its lockfile are the only tracked
+  # npm manifest. Majors are ignored below; minor and patch go into one grouped PR.
   - package-ecosystem: "npm"
-    directory: "/"
+    directory: "/dashboard"
     schedule:
       interval: "monthly"
     # Monthly + 7-day cooldown for version updates (merglbot-core/github#916, owner 2026-09-23);
@@ -42,6 +46,11 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+    groups:
+      npm-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
 
   # Base images (merglbot-core/github#772): without this lane a base image is never
   # bumped and EOL runtimes or unpatched OS packages stay in production unnoticed.
