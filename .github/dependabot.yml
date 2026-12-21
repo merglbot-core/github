@@ -28,6 +28,10 @@ updates:
         update-types:
           - "minor"
           - "patch"
+  # npm lane targets /dashboard on purpose (merglbot-core/github#1118): the repository
+  # root has no package.json, so the former directory "/" matched no manifest and the
+  # lane opened no PRs. dashboard/package.json and its lockfile are the only tracked
+  # npm manifest. Majors are ignored below; minor and patch go into one grouped PR.
   - package-ecosystem: "npm"
     directory: "/dashboard"
     schedule:
