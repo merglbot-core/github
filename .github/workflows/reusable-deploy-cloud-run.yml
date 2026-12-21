@@ -53,6 +53,15 @@ on:
         required: false
         type: boolean
         default: false
+      # merglbot-core/merglbot-admin#2004: both auth flags of `gcloud run deploy`
+      # write the service IAM policy (run.services.setIamPolicy). A caller whose
+      # invoker binding is managed out of band sets false, so the deploy identity
+      # needs no setIamPolicy and an existing service keeps its IAM unchanged.
+      manage_invoker_iam:
+        description: 'Legacy mode only: pass --allow-/--no-allow-unauthenticated (writes service IAM). false = pass neither; the existing service IAM stays as it is. Staged mode never writes IAM.'
+        required: false
+        type: boolean
+        default: true
       debounce_environment:
         description: 'Dedicated preconfigured environment with a 10-minute wait timer; owner activation required'
         type: string
@@ -654,6 +663,7 @@ jobs:
           STAGED_IMAGE: ${{ steps.build.outputs.full_image }}
           STAGED_REQUESTED_PUBLIC: ${{ inputs.allow_unauthenticated }}
           STAGED_POLICY_FILE: ${{ runner.temp }}/merglbot-staged-policy.py
+          MANAGE_INVOKER_IAM: ${{ inputs.manage_invoker_iam }}
         run: |
           set -euo pipefail
 
@@ -830,9 +840,13 @@ jobs:
           fi
 
           # Staging must never change service-wide access before validation.
-          # Legacy mode retains its existing explicit authentication behavior.
+          # Legacy mode retains its existing explicit authentication behavior
+          # unless the caller opts out with manage_invoker_iam=false; then neither
+          # flag is passed and the deploy never writes the service IAM policy.
           if [ -z "$STAGED_HEALTH_PATH" ]; then
-            if [ "${{ inputs.allow_unauthenticated }}" = "true" ]; then
+            if [ "$MANAGE_INVOKER_IAM" != "true" ]; then
+              echo "::notice::manage_invoker_iam=false: service IAM policy left unchanged"
+            elif [ "${{ inputs.allow_unauthenticated }}" = "true" ]; then
               gcloud_cmd+=("--allow-unauthenticated")
             else
               gcloud_cmd+=("--no-allow-unauthenticated")

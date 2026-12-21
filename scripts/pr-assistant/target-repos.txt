@@ -5,6 +5,7 @@
 #   python3 scripts/pr-assistant/repo-policy-manifest.py sync-target-repos --check
 #   python3 scripts/pr-assistant/repo-policy-manifest.py sync-target-repos --write
 # Enabled copy-deploy targets only. canonical_self entries stay in the manifest and coverage audit only.
+# rollout_tier=telemetry rows are V6 miner coverage only and never copy-deploy or rollout targets.
 
 merglbot-autodoplnky/autodoplnky-web
 
@@ -42,7 +43,6 @@ merglbot-extractors/facebook-extractor
 # NOTE: No active PR Assistant review owner in the 2026-05-31 rollout audit; keep out of required-check scope until ownership is deployed.
 merglbot-extractors/ga4-extractor
 merglbot-extractors/heureka-costs-extractor
-merglbot-extractors/ruzovyslon-forecast-exporter
 merglbot-extractors/shoptet-extractor
 
 merglbot-hodinarstvibechyne/hodinarstvi-web
