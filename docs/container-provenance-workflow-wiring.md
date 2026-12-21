@@ -9,12 +9,54 @@ only the generated temporary paths returned by the action. Existing workflow
 outputs retain their names. A pushing build still validates a missing digest;
 a non-pushing build without a manifest skips generation and upload.
 
-The binding test checks every referenced action output declaration, parses both
-multiline and single-line runner outputs, and compares each JSON value with its
-generated file. The local action manifest and executable must match the exact
-SHA-256 witnesses read from the pinned source commit. For a future pin bump,
-first verify the new landed commit, then update the workflow pin and both source
-witnesses together; rerun the binding and action tests. Tests do not fetch code.
+The binding tests check the workflow and the local `action.yml` only through
+parsed YAML (PyYAML's safe loader, extended to refuse a mapping key written twice
+and any merge key, and to read only `true` and `false` as booleans, so the
+trigger key is the string `on`), never through text matching, so a YAML comment
+cannot satisfy a check; the witnesses below hash the raw bytes.
+`Set up Python for provenance`, `Generate SLSA Provenance` and
+`Upload SLSA Provenance` must be the last three steps of `jobs.build`, in that
+order, after the steps with `id: build` and `id: parity`, each with exactly its
+expected keys and exactly the condition text
+`inputs.push || steps.build.outputs.digest != ''` (with or without a `${{ }}`
+wrapper and no text around it); expressions are compared as exact text. Neither the workflow
+nor `jobs.build` may add `env` or `defaults`, and `jobs.build` may not add
+`continue-on-error`. Setup pins `actions/setup-python` to a full
+commit SHA with only `python-version: '3.11'`. Generation has
+`id: provenance`, uses exactly the test's single pin literal
+`PROVENANCE_SOURCE` of `merglbot-core/github/actions/container-provenance`, and
+passes exactly the inputs `action.yml` declares, each bound to a known workflow
+expression. Upload pins `actions/upload-artifact` to a full commit SHA, names
+the artifact `slsa-provenance`, and its `path` lines are exactly the
+`provenance_path` and `platform_provenance_path` outputs. The job outputs
+`provenance`, `platform_provenance` and `platform_digest` and the
+`workflow_call` outputs `slsa_provenance` and `platform_provenance` must forward
+the matching outputs, the `workflow_call` input `push` must be a boolean and
+`registry`, `image_name`, `context` and `dockerfile` strings, and the
+`steps.provenance.outputs` names referenced in the workflow's expressions (the
+`${{ }}` parts of values and bare `if` values) must equal the four outputs of
+`action.yml`; a reference without a literal output name, or a `steps[...]`
+index without a literal step id, fails. Each of
+those forwards the same output of `steps.generate`, the only step of the
+composite action, with exactly `name`, `id`, `shell: bash`, `env` and `run`; its
+`env` binds exactly the seven expected variables. The test runs that `run`
+script with that `env` against fixture values, parses both multiline and single-line
+runner outputs, and compares each JSON value with its generated file. The
+attestation tests check that step's keys, `id: attest`, `shell: bash` and its
+`env` (`IMAGE` from the registry and image inputs, `INDEX_DIGEST` and
+`PLATFORM_DIGEST` from job build's `digest` and `platform_digest` outputs), that
+`jobs.attest` adds no `env`, `defaults` or `continue-on-error`, and that the job
+and `workflow_call` outputs `attestation_id`, `platform_attestation_id`,
+`image_digest` and `platform_digest` forward the matching outputs. They run the
+parsed `run` script with fixture values for those bindings against a fake
+gcloud, compare each call's arguments exactly (project, `IMAGE@digest`,
+attestor, key version, format) and require `attestation_id` to name the index
+attestation and `platform_attestation_id` the platform one. The local `action.yml` and
+`generate.py` must match the exact SHA-256 witnesses read from the pinned source
+commit; the witnesses cover only these two files. For a future pin bump, first
+re-read the new landed commit, then update the workflow pin,
+`PROVENANCE_SOURCE` and both witnesses together; rerun the binding and action
+tests. Tests do not fetch code or call git.
 
 The action emits canonical bare SHA-256 subjects with caller-bound metadata.
 It does not establish a SLSA assurance level, cryptographic signature, runtime
