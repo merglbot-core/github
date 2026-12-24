@@ -334,6 +334,79 @@ require('node:module').syncBuiltinESMExports();
             return []
         return [json.loads(line) for line in self.calls.read_text().splitlines()]
 
+    def test_publication_leaves_only_the_report_files(self):
+        for _ in range(2):
+            result = self.run_scanner()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["history.jsonl", "latest.json"])
+        self.assertEqual(len((self.output / "history.jsonl").read_text().splitlines()), 2)
+        self.assertEqual(json.loads(result.stdout), json.loads((self.output / "latest.json").read_text()))
+
+    def test_failed_publication_keeps_the_verdict_on_stdout_and_exits_incomplete(self):
+        # The output passes the startup check; the history is a FIFO, which publication refuses.
+        self.output.mkdir(mode=0o700)
+        os.mkfifo(self.output / "history.jsonl")
+        result = self.run_scanner(fixture_mode="real_conflict")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["status"], "CONFLICT")
+        self.assertIn("report publication failed", report["errors"])
+        self.assertEqual(sorted(p.name for p in self.output.iterdir()), ["history.jsonl"])
+
+    def test_publisher_never_receives_the_token(self):
+        import shutil
+        real = shutil.which("python3")
+        recorded = self.root / "publisher-env.jsonl"
+        wrapper = self.bin / "python3"
+        # Each publisher invocation appends one line; other Python calls are not recorded.
+        wrapper.write_text(f"""#!/bin/sh
+case "$2" in
+  *codeql_report_publish.py)
+    "{real}" -I -c 'import json, os, sys; open(sys.argv[1], "a").write(json.dumps([n for n in ("GH_TOKEN", "GITHUB_TOKEN") if n in os.environ]) + "\\n")' "{recorded}" ;;
+esac
+exec "{real}" "$@"
+""")
+        wrapper.chmod(0o755)
+        try:
+            result = self.run_scanner()
+        finally:
+            wrapper.unlink()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Only the names of token variables present are recorded, never any value.
+        calls = [json.loads(line) for line in recorded.read_text().splitlines()]
+        self.assertEqual(calls, [[]])
+
+    def test_scope_path_starting_with_a_dash_reaches_the_publisher(self):
+        import shutil
+        (self.root / "-scope.json").write_bytes(self.scope.read_bytes())
+        real = shutil.which("python3")
+        recorded = self.root / "publisher-args.json"
+        wrapper = self.bin / "python3"
+        wrapper.write_text(f"""#!/bin/sh
+"{real}" -I -c 'import json, sys; json.dump(sys.argv[2:], open(sys.argv[1], "w"))' "{recorded}" "$@"
+exec "{real}" "$@"
+""")
+        wrapper.chmod(0o755)
+        cwd = os.getcwd()
+        os.chdir(self.root)
+        try:
+            self.scope = Path("-scope.json")
+            result = self.run_scanner()
+        finally:
+            os.chdir(cwd)
+            wrapper.unlink()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--installation-scope=-scope.json", json.loads(recorded.read_text()))
+        self.assertTrue((self.output / "latest.json").exists())
+
+    def test_failed_publication_is_named_in_the_text_summary(self):
+        self.output.mkdir(mode=0o700)
+        os.mkfifo(self.output / "history.jsonl")
+        result = self.run_scanner(json_report=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("codeql-conflict-scan OK", result.stdout)
+        self.assertIn("report publication failed", result.stdout)
+
     def test_exact_installation_scope_scans_without_user_or_org_discovery(self):
         result = self.run_scanner()
         self.assertEqual(result.returncode, 0, result.stderr)

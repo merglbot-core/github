@@ -13,7 +13,11 @@
 // orgs through `user/orgs`; an opt-in App canary uses an exact approved scope.
 //
 // Output: ~/.merglbot/codeql-conflict/latest.json (+ history jsonl). Exit codes:
-//   0 = swept, no conflict     2 = conflict(s) found     1 = scan or output delivery incomplete
+//   0 = swept, no conflict     2 = conflict(s) found     1 = scan, report publication or output delivery incomplete
+// The report is published by codeql_report_publish.py: report writes, the rename and temporary
+// cleanup are relative to a pinned directory descriptor (history first, then an atomic
+// latest.json replace). When publication fails after collection, the verdict still reaches
+// stdout and the exit code is 1; the startup isolation check fails before any request.
 // A partial sweep is reported as status=DEGRADED with the unswept repos named; it is
 // NOT a clean zero. The autonomy digest renders this file and flags staleness.
 //
@@ -21,10 +25,11 @@
 // Installation canary: --installation-scope <approved.json> --output-dir <isolated-dir>
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync, appendFileSync, readFileSync,
+import { readFileSync,
   mkdtempSync, chmodSync, rmSync, existsSync, lstatSync, realpathSync, fstatSync, writeSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve, dirname, basename } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // A reader may stop consuming either stream. The collector still records its own verdict.
 function handleStreamError(error) {
@@ -94,8 +99,6 @@ function validateOutputIsolation() {
   }
 }
 validateOutputIsolation();
-const LATEST = join(OUT_DIR, 'latest.json');
-const HISTORY = join(OUT_DIR, 'history.jsonl');
 const isolatedGhConfig = scopeFile ? mkdtempSync(join(tmpdir(), 'merglbot-codeql-gh-')) : null;
 if (isolatedGhConfig) {
   chmodSync(isolatedGhConfig, 0o700);
@@ -192,7 +195,7 @@ function gh(ghArgs, { retry404 = false } = {}) {
 function workflowStructure(body) {
   // Psych projects parsed YAML; comments cannot masquerade as steps.
   // Keep the parser's environment and output bounded and never pass it the token.
-  const parsed = execFileSync('ruby', [new URL('./codeql_workflow_probe.rb', import.meta.url).pathname], {
+  const parsed = execFileSync('ruby', [fileURLToPath(new URL('./codeql_workflow_probe.rb', import.meta.url))], {
     input: body, encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024,
     env: { PATH: process.env.PATH || '/usr/bin:/bin' },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -463,12 +466,29 @@ function collect() {
 
 function publishReport() {
   report.finished_at = new Date().toISOString();
-  validateOutputIsolation();
-  mkdirSync(OUT_DIR, { recursive: true });
-  writeFileSync(LATEST, JSON.stringify(report, null, 2) + '\n');
-  appendFileSync(HISTORY, JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
+  const payload = JSON.stringify({
+    latest: JSON.stringify(report, null, 2) + '\n',
+    history: JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }),
+  });
+  // Values are passed as `--name=value`, so a path that starts with `-` stays a value.
+  const publisher = ['-I', fileURLToPath(new URL('./codeql_report_publish.py', import.meta.url)), `--output-dir=${resolve(OUT_DIR)}`];
+  // The scanner and the publisher share the working directory, so the scope path is passed as given.
+  if (scopeFile) publisher.push(`--installation-scope=${scopeFile}`);
+  try {
+    validateOutputIsolation();
+    // The publisher needs only local files and stdin; it never receives the token.
+    execFileSync('python3', publisher, {
+      input: payload, stdio: ['pipe', 'ignore', 'ignore'], timeout: 30000,
+      env: { PATH: process.env.PATH || '/usr/bin:/bin' },
+    });
+  } catch {
+    // The verdict still reaches stdout. Durable publication of this run was not confirmed.
+    report.errors.push('report publication failed');
+    process.exitCode = 1;
+  }
+  const published = !report.errors.includes('report publication failed');
   return wantJson ? JSON.stringify(report) + '\n'
-    : `codeql-conflict-scan ${report.status}: swept ${report.repos_swept}/${report.repos_active} active repos in ${Object.keys(report.orgs).length} orgs; default-setup=${report.default_setup_configured} advanced=${report.advanced_workflow} conflicts=${report.conflicts.length} unswept=${report.unswept.length} unreadable=${report.unreadable.length}\n`;
+    : `codeql-conflict-scan ${report.status}: swept ${report.repos_swept}/${report.repos_active} active repos in ${Object.keys(report.orgs).length} orgs; default-setup=${report.default_setup_configured} advanced=${report.advanced_workflow} conflicts=${report.conflicts.length} unswept=${report.unswept.length} unreadable=${report.unreadable.length}${published ? '' : '; report publication failed'}\n`;
 }
 
 function writeStream(stream, text) {
