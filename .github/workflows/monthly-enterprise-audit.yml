@@ -21,7 +21,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  ORGS: "merglbot-autodoplnky merglbot-cerano merglbot-core merglbot-denatura merglbot-extractors merglbot-hodinarstvibechyne merglbot-kiteboarding merglbot-milan-private merglbot-proteinaco merglbot-public"
+  ORGS: "merglbot-autodoplnky merglbot-cerano merglbot-core merglbot-denatura merglbot-extractors merglbot-hodinarstvibechyne merglbot-kiteboarding merglbot-milan-private merglbot-momanio merglbot-proteinaco merglbot-public"
 
 jobs:
   audit-settings:
@@ -61,53 +61,83 @@ jobs:
           echo "|--------------|-----------------|----------------|--------------|" >> "$GITHUB_STEP_SUMMARY"
           
           ISSUES_FOUND=0
+          # An unreadable setting is reported as not read, never as a violation and
+          # never as compliance (merglbot-core/github#1113).
+          NOT_READ=0
+          READ=0
+          
+          # Reads one field into VALUE. A failed request (the job token gets HTTP 403
+          # on organization settings) and a missing field both give "unknown". A plain
+          # `//` in jq would also turn a real `false` into "unknown".
+          RESPONSE="$RUNNER_TEMP/org-response.json"
+          read_setting() {
+            local endpoint="$1" field="$2" status
+            VALUE="unknown"
+            if gh api "$endpoint" >"$RESPONSE" 2>"$RUNNER_TEMP/gh-err"; then
+              VALUE=$(jq -r --arg f "$field" '.[$f] | if . == null then "unknown" else tostring end' "$RESPONSE") || VALUE="unknown"
+              VALUE="${VALUE:-unknown}"
+              status="field missing"
+            else
+              status=$(grep -oE 'HTTP [0-9]{3}' "$RUNNER_TEMP/gh-err" | head -n1 || true)
+            fi
+            if [ "$VALUE" = "unknown" ]; then
+              NOT_READ=$((NOT_READ + 1))
+              echo "::warning::Could not read ${field} from ${endpoint} (${status:-request failed}); setting not evaluated"
+            else
+              READ=$((READ + 1))
+            fi
+          }
+          
+          # Compares VALUE with the expected value and sets MARK.
+          check_setting() {
+            if [ "$VALUE" = "unknown" ]; then
+              MARK="❔"
+            elif [ "$VALUE" = "$1" ]; then
+              MARK="✅"
+            else
+              MARK="❌"
+              ISSUES_FOUND=$((ISSUES_FOUND + 1))
+            fi
+          }
           
           for org in $ORGS; do
             echo "Auditing: $org"
             
-            # Get Actions permissions
-            ACTIONS=$(gh api "/orgs/${org}/actions/permissions" 2>/dev/null || echo '{}')
-            ALLOWED=$(echo "$ACTIONS" | jq -r '.allowed_actions // "unknown"')
+            read_setting "/orgs/${org}/actions/permissions" allowed_actions
+            check_setting selected
+            ALLOWED="$VALUE" ALLOWED_OK="$MARK"
             
-            # Get workflow permissions
-            WORKFLOW=$(gh api "/orgs/${org}/actions/permissions/workflow" 2>/dev/null || echo '{}')
-            PERMS=$(echo "$WORKFLOW" | jq -r '.default_workflow_permissions // "unknown"')
+            read_setting "/orgs/${org}/actions/permissions/workflow" default_workflow_permissions
+            check_setting read
+            PERMS="$VALUE" PERMS_OK="$MARK"
             
-            # Get org settings
-            ORG_SETTINGS=$(gh api "/orgs/${org}" 2>/dev/null || echo '{}')
-            PUBLIC=$(echo "$ORG_SETTINGS" | jq -r '.members_can_create_public_repositories // "unknown"')
-            
-            # Check for issues
-            ALLOWED_OK="✅"
-            PERMS_OK="✅"
-            PUBLIC_OK="✅"
-            
-            if [ "$ALLOWED" != "selected" ]; then
-              ALLOWED_OK="❌"
-              ISSUES_FOUND=$((ISSUES_FOUND + 1))
-            fi
-            
-            if [ "$PERMS" != "read" ]; then
-              PERMS_OK="❌"
-              ISSUES_FOUND=$((ISSUES_FOUND + 1))
-            fi
-            
-            if [ "$PUBLIC" == "true" ]; then
-              PUBLIC_OK="❌"
-              ISSUES_FOUND=$((ISSUES_FOUND + 1))
-            fi
+            read_setting "/orgs/${org}" members_can_create_public_repositories
+            check_setting false
+            PUBLIC="$VALUE" PUBLIC_OK="$MARK"
             
             echo "| $org | $ALLOWED_OK $ALLOWED | $PERMS_OK $PERMS | $PUBLIC_OK $PUBLIC |" >> "$GITHUB_STEP_SUMMARY"
             
             # Save to JSON
-            echo "{\"org\":\"$org\",\"allowed_actions\":\"$ALLOWED\",\"workflow_permissions\":\"$PERMS\",\"public_repos\":\"$PUBLIC\"}" >> reports/org-settings.jsonl
+            jq -nc --arg org "$org" --arg a "$ALLOWED" --arg w "$PERMS" --arg p "$PUBLIC" \
+              '{org: $org, allowed_actions: $a, workflow_permissions: $w, public_repos: $p}' >> reports/org-settings.jsonl
           done
           
           echo "" >> "$GITHUB_STEP_SUMMARY"
           
-          if [ $ISSUES_FOUND -gt 0 ]; then
+          if [ "$NOT_READ" -gt 0 ]; then
+            echo "❔ **$NOT_READ settings could not be read.** They were not compared and are not proof of compliance." >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          
+          if [ "$ISSUES_FOUND" -gt 0 ]; then
             echo "⚠️ **Found $ISSUES_FOUND configuration issues!**" >> "$GITHUB_STEP_SUMMARY"
             echo "has_issues=true" >> "$GITHUB_OUTPUT"
+          elif [ "$READ" -eq 0 ]; then
+            echo "No setting could be read; nothing was evaluated." >> "$GITHUB_STEP_SUMMARY"
+            echo "has_issues=false" >> "$GITHUB_OUTPUT"
+          elif [ "$NOT_READ" -gt 0 ]; then
+            echo "No violation among the settings that could be read." >> "$GITHUB_STEP_SUMMARY"
+            echo "has_issues=false" >> "$GITHUB_OUTPUT"
           else
             echo "✅ **All organizations configured correctly!**" >> "$GITHUB_STEP_SUMMARY"
             echo "has_issues=false" >> "$GITHUB_OUTPUT"
@@ -122,16 +152,23 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           
           TOTAL_RUNNERS=0
+          RUNNERS_NOT_READ=0
           
           for org in $ORGS; do
-            RUNNERS=$(gh api "/orgs/${org}/actions/runners" 2>/dev/null | jq '.total_count // 0')
+            # A failed read is counted as not read, never as zero runners.
+            if ! RUNNERS=$(gh api "/orgs/${org}/actions/runners" --jq '.total_count' 2>/dev/null) || ! [[ "$RUNNERS" =~ ^[0-9]+$ ]]; then
+              RUNNERS_NOT_READ=$((RUNNERS_NOT_READ + 1))
+              continue
+            fi
             if [ "$RUNNERS" -gt 0 ]; then
               echo "- **$org**: $RUNNERS runners" >> "$GITHUB_STEP_SUMMARY"
               TOTAL_RUNNERS=$((TOTAL_RUNNERS + RUNNERS))
             fi
           done
           
-          if [ $TOTAL_RUNNERS -eq 0 ]; then
+          if [ "$RUNNERS_NOT_READ" -gt 0 ]; then
+            echo "❔ Runners could not be read in $RUNNERS_NOT_READ organizations; those are not evaluated." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$TOTAL_RUNNERS" -eq 0 ]; then
             echo "No self-hosted runners configured (using GitHub-hosted only)" >> "$GITHUB_STEP_SUMMARY"
           fi
 
