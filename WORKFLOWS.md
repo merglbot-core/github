@@ -189,6 +189,12 @@ silently failed since 4. 4. 2026 behind `continue-on-error`). The upload step no
 and the PR comment fires only when the scan itself fails. Measured 20. 10. 2026: two callers left
 (`merglbot-public/docs`, `merglbot-denatura/acquisition-analysis`), both already grant `actions: read`.
 
+Input `runs-on` (github#1150): `ubuntu-24.04` (default) or `ubuntu-slim` (1 vCPU, 0.002 USD/min,
+15-min job cap); any other value falls back to `ubuntu-24.04`. Nothing changes for a caller that
+does not set it. The scanner is installed into `RUNNER_TEMP` without sudo, so the job also runs in
+the unprivileged slim container. A caller moves to slim only after its own measurement shows that
+neither the p50 nor the p90 of the job duration got worse, and rolls back by removing the input.
+
 ### Optional steps (all default to `false`, so existing callers are unaffected)
 
 | input | default | what it adds |
@@ -387,6 +393,10 @@ and a job summary per event.
   run with all its PRs, or the sweep), so a pending run is only replaced by one that covers the
   same PRs.
 - **Permissions:** `actions: write`, `checks: read`, `pull-requests: read`, granted by the caller.
+- **Runner:** input `runs-on` (github#1150), `ubuntu-24.04` (default) or `ubuntu-slim`; any other
+  value falls back to `ubuntu-24.04`. Nothing changes for a caller that does not set it. A caller
+  moves to slim only after its own measurement shows that neither the p50 nor the p90 of the job
+  duration got worse, and rolls back by removing the input.
 - **Failure:** a write that did not land, a PR that could not be evaluated, or an incomplete
   listing (also at the re-check before a write) fails the job (red). In a sweep the other PRs
   are still handled.
