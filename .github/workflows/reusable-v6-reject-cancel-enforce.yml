@@ -71,6 +71,16 @@ on:
         description: 'Newline-separated workflow paths (.github/workflows/<file>) whose runs may be cancelled on a rejected head'
         required: true
         type: string
+      # --- runner (merglbot-core/github#1150) ---
+      runs-on:
+        description: >-
+          Runner label for the enforce job: `ubuntu-24.04` (default) or `ubuntu-slim`
+          (1 vCPU, 0.002 USD/min vs 0.006, 15-min job cap); any other value runs on
+          ubuntu-24.04. A caller opts in with `runs-on: ubuntu-slim` and rolls back by
+          removing it.
+        required: false
+        type: string
+        default: 'ubuntu-24.04'
 
 permissions:
   contents: read
@@ -78,7 +88,12 @@ permissions:
 jobs:
   enforce:
     name: v6-reject-cancel-enforce
-    runs-on: ubuntu-24.04
+    # Allowlist, not pass-through (same shape as pr-gate.yml, github#913): a caller can only
+    # choose between the two hosted labels; any other value falls back to ubuntu-24.04, and the
+    # default keeps every existing caller there. The job is one `python3 -I` script that calls
+    # `gh api`; the timeout below and the 300 s sweep budget stay inside the 15-min cap of the
+    # 1-vCPU runner.
+    runs-on: ${{ inputs.runs-on == 'ubuntu-slim' && 'ubuntu-slim' || 'ubuntu-24.04' }}
     timeout-minutes: 8
     # A pending run is replaced only by a later run of the same key, and each key covers the
     # same scope (one PR per comment, one cancelled run and all its PRs, or the full sweep), so
