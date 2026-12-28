@@ -69,3 +69,26 @@ personal credential fallback. Run one separately approved grant per
 organization; a single installation token cannot cover the entire estate.
 The current local launchd source and schedule remain unchanged until a
 reviewed installation step and runtime proof are available.
+
+## Report files and interrupted runs
+
+These rules apply to both modes. The operator must provide a report directory
+that only the user running the scanner can write to, with regular files in it,
+and must run one scan at a time into it. Apart from refusing symlinked report
+files in installation mode, the scanner does not check this. Concurrent scans
+into one directory and changes to its files or path during a scan are outside
+this contract.
+
+- `latest.json` is written in place, so an existing file keeps its mode and
+  access control entries. A write that stops partway can leave an incomplete
+  JSON document. Readers must parse the whole document and treat a parse
+  failure or an old `at` value as a missing result, never as a clean one. The
+  next scan that writes its report overwrites the content, whatever its status.
+- `history.jsonl` receives one row per written report, after `latest.json`. An
+  interrupted append can leave an unfinished last row. The next scan reads the
+  file and starts its row on a new line in that case; if it cannot read the
+  file, it appends without this check. Readers must skip a line that does not
+  parse.
+- The files are not flushed to the disk explicitly. After a crash or power loss
+  the newest result can be missing from either file, and the history can lack a
+  row for a report that was written.

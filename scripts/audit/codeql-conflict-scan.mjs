@@ -461,12 +461,23 @@ function collect() {
     : report.conflicts.length ? 2 : 0;
 }
 
+// An interrupted append can leave the last history row unfinished. Starting the
+// next row on its own line keeps the damage to that one row.
+function historySeparator() {
+  try {
+    const history = readFileSync(HISTORY);
+    return history.length && history[history.length - 1] !== 0x0a ? '\n' : '';
+  } catch {
+    return ''; // No history yet, or it cannot be read back: append as is.
+  }
+}
+
 function publishReport() {
   report.finished_at = new Date().toISOString();
   validateOutputIsolation();
   mkdirSync(OUT_DIR, { recursive: true });
   writeFileSync(LATEST, JSON.stringify(report, null, 2) + '\n');
-  appendFileSync(HISTORY, JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
+  appendFileSync(HISTORY, historySeparator() + JSON.stringify({ at: report.at, status: report.status, swept: report.repos_swept, active: report.repos_active, conflicts: report.conflicts.map(c => c.repo), unswept: report.unswept.length }) + '\n');
   return wantJson ? JSON.stringify(report) + '\n'
     : `codeql-conflict-scan ${report.status}: swept ${report.repos_swept}/${report.repos_active} active repos in ${Object.keys(report.orgs).length} orgs; default-setup=${report.default_setup_configured} advanced=${report.advanced_workflow} conflicts=${report.conflicts.length} unswept=${report.unswept.length} unreadable=${report.unreadable.length}\n`;
 }
