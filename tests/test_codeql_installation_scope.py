@@ -659,6 +659,56 @@ process.stderr.write = (chunk, ...args) => {
         self.assertFalse((self.root / 'missing-report.json').exists())
         self.assertEqual(self.calls_made(), [])
 
+    def test_unfinished_history_row_stays_separate_from_the_next_row(self):
+        complete = b'{"at":"2026-01-01T00:00:00.000Z","status":"OK"}'
+        history = self.output / "history.jsonl"
+        self.output.mkdir()
+        for name, previous, separator in (
+            ("empty", b"", b""),
+            ("complete", complete + b"\n", b""),
+            ("unfinished", complete + b"\n" + complete[:20], b"\n"),
+            ("missing newline", complete, b"\n"),
+            ("zero-filled tail", complete + b"\n" + b"\0" * 8, b"\n"),
+        ):
+            with self.subTest(name):
+                history.write_bytes(previous)
+                result = self.run_scanner()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                written = history.read_bytes()
+                self.assertTrue(written.startswith(previous + separator + b"{"), written)
+                added = written[len(previous + separator):]
+                self.assertEqual(added.count(b"\n"), 1)
+                self.assertTrue(added.endswith(b"\n"))
+                self.assertEqual(json.loads(added)["at"], json.loads(result.stdout)["at"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read every file")
+    def test_history_that_cannot_be_read_back_is_still_appended(self):
+        history = self.output / "history.jsonl"
+        self.output.mkdir()
+        history.write_bytes(b'{"status":"OK"}\n')
+        history.chmod(0o200)
+        result = self.run_scanner()
+        history.chmod(0o600)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([json.loads(row)["status"] for row in history.read_text().splitlines()], ["OK", "OK"])
+
+    def test_incomplete_latest_report_never_parses_and_the_next_scan_replaces_it(self):
+        result = self.run_scanner()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        latest = self.output / "latest.json"
+        complete = latest.read_bytes()
+        self.assertTrue(complete.endswith(b"}\n"))
+        for length in range(len(complete) - 1):
+            with self.assertRaises(json.JSONDecodeError):
+                json.loads(complete[:length])
+        latest.write_bytes(complete[:len(complete) // 2])
+        latest.chmod(0o600)
+        inode = latest.stat().st_ino
+        result = self.run_scanner()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(latest.read_bytes()), json.loads(result.stdout))
+        self.assertEqual((latest.stat().st_ino, latest.stat().st_mode & 0o777), (inode, 0o600))
+
     def test_unknown_default_setup_state_is_unswept(self):
         result = self.run_scanner(fixture_mode="unknown_state")
         self.assertEqual(result.returncode, 1)
