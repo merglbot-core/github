@@ -272,7 +272,7 @@ jobs:
         # failure remains fail-closed but does not add a second missing-file
         # failure that obscures the original cause.
         if: inputs.scan && always() && hashFiles('trivy-results.sarif') != ''
-        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: 'trivy-results.sarif'
 
@@ -297,7 +297,7 @@ jobs:
       - name: Authenticate to GCP
         if: inputs.push
         id: auth
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ secrets.wif_provider }}
           service_account: ${{ secrets.wif_service_account }}
@@ -475,7 +475,7 @@ jobs:
           fi
 
       - name: Authenticate to GCP
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
         with:
           workload_identity_provider: ${{ secrets.wif_provider }}
           service_account: ${{ secrets.wif_service_account }}
