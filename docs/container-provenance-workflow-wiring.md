@@ -65,6 +65,8 @@ a tree, not a submodule, and holds only `README.md`, `action.yml` and
 `generate.py`, each a blob with mode 100644 or 100755; every name, type and mode
 is checked before any content is read. In a partial clone git may fetch the
 commit's missing trees and blobs from its promisor remote while they are read.
+A git before 2.44 may also fetch a missing pin that way, without the explicit
+fetch above; the same checks then apply to the same commit.
 git runs without the repository-local variables that choose a repository and
 with replacement refs ignored; fetched files are only hashed, never run. A pin bump
 to a commit with the same action content, a Dependabot bump included, needs no
@@ -75,7 +77,11 @@ The action emits canonical bare SHA-256 subjects with caller-bound metadata.
 It does not establish a SLSA assurance level, cryptographic signature, runtime
 adoption, or financial savings. Workflow binding tests execute the composite
 action locally with isolated fixture files; signing tests use a fake gcloud.
-They do not build or push a container or access GCP.
+They do not build or push a container or access GCP. The tests run the generator
+from a copy in a temporary directory of its own, so an untracked file beside it
+in the checkout is never imported. The signing script runs in a temporary
+directory and gets only `PATH` from the caller's environment, so a `BASH_ENV`
+file or an exported shell function cannot replace the fake gcloud.
 
 Landing order: verified source github#1012, this separately reviewed protected
 workflow proposal, then separately authorized caller adoption and natural

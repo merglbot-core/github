@@ -37,6 +37,7 @@ PROVENANCE_SOURCE_SHA256 = {
 }
 PROVENANCE_REF = 'merglbot-core/github/actions/container-provenance'
 PROVENANCE_DIR = 'actions/container-provenance'
+LOCAL_ACTION = REPOSITORY / PROVENANCE_DIR
 PROVENANCE_USES = re.compile(re.escape(PROVENANCE_REF) + r'@([0-9a-f]{40})')
 PROVENANCE_FILES = frozenset({'README.md', 'action.yml', 'generate.py'})
 PROVENANCE_GUARD = "inputs.push || steps.build.outputs.digest != ''"
@@ -367,7 +368,9 @@ class PlatformAttestationTests(unittest.TestCase):
         The step's ``env`` must bind IMAGE to the registry and image inputs and
         INDEX_DIGEST and PLATFORM_DIGEST to job build's ``digest`` and
         ``platform_digest`` outputs, which forward steps ``build`` and ``parity``.
-        The script then runs with fixture values for exactly those bindings.
+        The script then runs in a temporary directory with fixture values for
+        exactly those bindings and inherits only PATH, so a BASH_ENV file or an
+        exported shell function of the caller cannot replace the fake gcloud.
         Returns the exit code, the runner outputs and the gcloud calls.
         """
         jobs = self.jobs()
@@ -396,8 +399,8 @@ class PlatformAttestationTests(unittest.TestCase):
             calls = root / "calls"
             # GitHub runs `shell: bash` as `bash --noprofile --norc -eo pipefail {0}`.
             result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
-                capture_output=True, text=True,
-                env={**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                capture_output=True, text=True, cwd=root,
+                env={"PATH": str(root) + os.pathsep + os.environ["PATH"], "HOME": str(root),
                      "IMAGE": ATTEST_IMAGE,
                      "INDEX_DIGEST": INDEX, "PLATFORM_DIGEST": child,
                      "FAIL_DIGEST": child if fail else "", "CALLS": str(calls),
@@ -431,6 +434,25 @@ class PlatformAttestationTests(unittest.TestCase):
         self.assertEqual(calls, [self.sign(INDEX)])
         self.assertEqual(output, {'attestation_id': self.occurrence(INDEX),
                                   'platform_attestation_id': self.occurrence(INDEX)})
+
+    def test_caller_shell_startup_cannot_replace_the_fake_gcloud(self):
+        expected = self.run_step()
+        self.assertEqual(expected[2], [self.sign(INDEX), self.sign(CHILD)])
+        body = '() { echo hijacked; }'
+        with tempfile.TemporaryDirectory() as directory:
+            stub = Path(directory) / 'gcloud'
+            stub.write_text('#!/bin/sh\nexit 73\n')
+            stub.chmod(0o755)
+            startup = Path(directory) / 'startup.sh'
+            startup.write_text('gcloud' + body + '\n')
+            for name, value in (('BASH_ENV', str(startup)), ('BASH_FUNC_gcloud%%', body)):
+                with self.subTest(variable=name), mock.patch.dict(os.environ, {name: value}):
+                    # The variable does replace the stub in a shell that inherits it.
+                    plain = subprocess.run(['bash', '--noprofile', '--norc', '-c', 'gcloud'],
+                                           capture_output=True, text=True, timeout=10,
+                                           env={name: value, 'PATH': directory + os.pathsep + os.environ['PATH']})
+                    self.assertEqual((plain.returncode, plain.stdout), (0, 'hijacked\n'))
+                    self.assertEqual(self.run_step(), expected)
 
     def test_attestation_ids_and_digests_are_exported(self):
         jobs = self.jobs()
@@ -523,12 +545,19 @@ class PlatformProvenanceTests(unittest.TestCase):
     def test_pinned_commit_carries_the_witnessed_action(self):
         assert_pinned_witnesses(pinned_action_files(REPOSITORY, self.pin()))
 
-    def action_step(self, inputs):
-        """Check the witnessed local action; return its directory, script and env bindings."""
-        action = WORKFLOW.parents[2] / 'actions/container-provenance'
+    def action_step(self, inputs, action):
+        """Copy the witnessed local action to the new directory ``action``; return its script and env bindings.
+
+        Each witnessed file is read once and the copy holds exactly the checked
+        bytes. The script runs from the copy, so any other file of the checkout's
+        action directory, such as an untracked module, cannot change the result.
+        """
+        action.mkdir()
         for name, expected in PROVENANCE_SOURCE_SHA256.items():
-            self.assertEqual(hashlib.sha256((action / name).read_bytes()).hexdigest(), expected,
+            content = (LOCAL_ACTION / name).read_bytes()
+            self.assertEqual(hashlib.sha256(content).hexdigest(), expected,
                              'Local action must match the immutable workflow pin')
+            (action / name).write_bytes(content)
         manifest = self.mapping(load_yaml((action / 'action.yml').read_text()), 'action.yml')
         self.assertEqual(set(self.mapping(manifest.get('inputs'), 'action inputs')), PROVENANCE_INPUTS)
         outputs = self.mapping(manifest.get('outputs'), 'action outputs')
@@ -556,7 +585,7 @@ class PlatformProvenanceTests(unittest.TestCase):
                 bindings[name] = str(action)
             else:
                 bindings[name] = inputs[re.fullmatch(r'\$\{\{ inputs\.([a-z-]+) \}\}', value)[1]]
-        return action, script, bindings
+        return script, bindings
 
     def generate(self, candidate=INDEX, platform=CHILD):
         """Resolve parsed workflow bindings, then execute the composite action's shell."""
@@ -595,9 +624,9 @@ class PlatformProvenanceTests(unittest.TestCase):
         for text in expressions(workflow):
             referenced.update(provenance_references(text))
         self.assertEqual(referenced, PROVENANCE_OUTPUTS)
-        action, script, bindings = self.action_step(inputs)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            script, bindings = self.action_step(inputs, root / 'action')
             output = root / "output"
             tools = root / 'bin'
             tools.mkdir()
@@ -643,6 +672,35 @@ class PlatformProvenanceTests(unittest.TestCase):
         self.assertEqual(projected['predicate'], full['predicate'])
         self.assertEqual(full['predicate']['buildConfig'], {'context': './services', 'dockerfile': './services/Dockerfile'})
         self.assertEqual(len(full['subject']), 2)
+
+    def local_action(self, extra):
+        """Make the tests read a local action that holds the real files and ``extra``."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        action = Path(directory.name)
+        files = {name: (LOCAL_ACTION / name).read_bytes() for name in PROVENANCE_SOURCE_SHA256}
+        for name, content in {**files, **extra}.items():
+            (action / name).write_bytes(content)
+        patch = mock.patch.object(sys.modules[__name__], 'LOCAL_ACTION', action)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return action
+
+    def test_untracked_module_beside_the_generator_is_not_imported(self):
+        action = self.local_action({'json.py': b'raise SystemExit(41)\n'})
+        # Started from that directory, the generator does import the extra module.
+        direct = subprocess.run([sys.executable, '-B', str(action / 'generate.py')], capture_output=True, timeout=10,
+                                env={'PATH': os.environ['PATH']})
+        self.assertEqual(direct.returncode, 41)
+        code, documents = self.generate()
+        self.assertEqual(code, 0)
+        self.assertEqual(set(documents), {'provenance_path', 'platform_provenance_path'})
+
+    def test_changed_local_generator_is_refused(self):
+        content = (LOCAL_ACTION / 'generate.py').read_bytes()
+        self.local_action({'generate.py': content + b'\n'})
+        with self.assertRaisesRegex(AssertionError, 'Local action must match the immutable workflow pin'):
+            self.generate()
 
     def test_malformed_platform_fails_before_upload_outputs(self):
         code, documents = self.generate(platform='bad')

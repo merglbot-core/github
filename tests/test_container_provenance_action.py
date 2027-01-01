@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ACTION = Path(__file__).resolve().parents[1] / "actions/container-provenance"
 INDEX = "sha256:" + "1" * 64
@@ -35,13 +36,18 @@ class ContainerProvenanceActionTests(unittest.TestCase):
         bindings = {}
         for name, value in re.findall(r"^        ([A-Z_]+): (.+)$", source, re.MULTILINE):
             if value == "${{ github.action_path }}":
-                bindings[name] = str(ACTION)
+                bindings[name] = ACTION  # replaced by an isolated copy below
             else:
                 match = re.fullmatch(r"\$\{\{ inputs\.([a-z-]+) \}\}", value)
                 self.assertIsNotNone(match, "Review new action environment bindings")
                 bindings[name] = inputs[match[1]]
         with tempfile.TemporaryDirectory(prefix="provenance-action-contract-") as directory:
             root = Path(directory)
+            # Only the generator is copied, so an untracked module beside it cannot be imported.
+            action = root / "action"
+            action.mkdir()
+            shutil.copyfile(ACTION / "generate.py", action / "generate.py")
+            bindings = {name: str(action) if value is ACTION else value for name, value in bindings.items()}
             tools = root / "bin"
             tools.mkdir()
             for tool in ("gcloud", "docker", "curl", "wget", "gh"):
@@ -161,6 +167,21 @@ class ContainerProvenanceActionTests(unittest.TestCase):
         self.assertEqual(docs["provenance.json"]["subject"], [{"name": IMAGE, "digest": {"sha256": INDEX[7:]}}])
         self.assertNotIn("platform_provenance=", output)
         self.assert_published_statement_matches(output, docs["provenance.json"])
+
+    def test_untracked_module_beside_the_generator_is_not_imported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            action = Path(directory)
+            for name in ("action.yml", "generate.py"):
+                shutil.copyfile(ACTION / name, action / name)
+            (action / "json.py").write_text("raise SystemExit(41)\n")
+            # Started from that directory, the generator does import the extra module.
+            direct = subprocess.run([sys.executable, "-B", str(action / "generate.py")],
+                                    capture_output=True, timeout=10, env={"PATH": os.environ["PATH"]})
+            self.assertEqual(direct.returncode, 41)
+            with mock.patch.object(sys.modules[__name__], "ACTION", action):
+                code, docs, _, stderr = self.generate()
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(set(docs), {"provenance.json", "platform-provenance.json"})
 
     def test_malformed_index_never_publishes_statements(self):
         for invalid in ("", "1" * 64, "sha256:", "sha256:" + "1" * 63,
