@@ -427,7 +427,7 @@ jobs:
       - name: Generate SLSA Provenance
         if: inputs.push || steps.build.outputs.digest != ''
         id: provenance
-        uses: merglbot-core/github/actions/container-provenance@5b04c8ec5aa54c1c00f4b1af7f193761294e5872
+        uses: merglbot-core/github/actions/container-provenance@5cfa6fbc25087202007ca8f3426b0f67e24bfcca
         with:
           candidate-digest: ${{ steps.build.outputs.digest }}
           platform-digest: ${{ steps.parity.outputs.platform_digest }}
