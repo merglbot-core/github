@@ -3,7 +3,7 @@ import base64
 import datetime as dt
 import json
 import os
-from github_client import CHECKS, WORKFLOWS, GUARD, Gap, digest, instant
+from github_client import CHECKS, WORKFLOWS, GUARD, GUARD_REASON, Gap, digest, instant
 
 REPOS = ('merglbot-core/infra', 'merglbot-extractors/denatura-forecast-exporter')
 SWITCH = 'CI_DELAY_ENABLED'
@@ -21,7 +21,8 @@ def write_switch(gh, repo, enabled=False):
             'set' if enabled else 'delete', SWITCH, '--repo', repo]
     if enabled:
         args += ['--body', 'true']
-    gh.command(args, raw=True, env={**os.environ, 'CODEX_GUARD_ALLOW_GITHUB_MUTATION': '1'})
+    gh.command(args, raw=True, env={**os.environ, 'CODEX_GUARD_ALLOW_GITHUB_MUTATION': '1',
+                                     'CODEX_GUARD_REASON': GUARD_REASON})
 
 
 def disable(gh, repos=REPOS, apply=False):

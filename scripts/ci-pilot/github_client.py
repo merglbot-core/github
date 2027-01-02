@@ -25,6 +25,8 @@ TRUSTED_WORKFLOW_SHA256 = dict(zip(REPOS, (
     "71a5a36e93245225fce8e3e7297360ebdf31895fbd36bf497f53792270767941",
     "6bc142187c566945d6fd92f7713ea09f3b4db0a5f3f386007d98ff666e5d2832")))
 GUARD = Path.home() / ".codex/bin/codex-guarded-command"
+# The guard asks for the issue a write belongs to; a fixed value replaces an inherited one of other work.
+GUARD_REASON = "merglbot-core/github#782"
 
 
 class Gap(Exception):
@@ -101,7 +103,8 @@ class GitHub:
                 "delete" if value is None else "set", name, "--repo", repo]
         if value is not None:
             args += ["--body", str(value)]
-        self.command(args, raw=True, env={**os.environ, "CODEX_GUARD_ALLOW_GITHUB_MUTATION": "1"})
+        self.command(args, raw=True, env={**os.environ, "CODEX_GUARD_ALLOW_GITHUB_MUTATION": "1",
+                                          "CODEX_GUARD_REASON": GUARD_REASON})
 
     def snapshot(self, receipt):
         repo, number = receipt["repo"], receipt["pr"]
