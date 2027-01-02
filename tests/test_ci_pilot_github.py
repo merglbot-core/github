@@ -2,6 +2,7 @@ import importlib.util
 import base64
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -135,6 +136,16 @@ class GitHubTests(unittest.TestCase):
                 gh.api = lambda path: ({"content": base64.b64encode(content.encode()).decode()}
                                        if "/contents/" in path else pr if "/pulls/" in path else {})
                 self.assertEqual(gh.snapshot(RECEIPT)["selector_supported"], index == 0)
+
+    def test_every_mutation_names_its_issue_and_not_an_inherited_one(self):
+        gh = c.GitHub()
+        gh.command = MagicMock()
+        with patch.dict(os.environ, {"CODEX_GUARD_REASON": "other/repository#7"}):
+            gh.mutate(c.REPOS[0], c.SHA_VAR, "a" * 40)
+            gh.mutate(c.REPOS[0], c.SHA_VAR)
+        self.assertEqual([call.args[0][4] for call in gh.command.call_args_list], ["set", "delete"])
+        self.assertEqual([call.kwargs["env"]["CODEX_GUARD_REASON"] for call in gh.command.call_args_list],
+                         ["merglbot-core/github#782"] * 2)
 
     def test_mutation_is_scoped_and_guarded(self):
         gh = c.GitHub()

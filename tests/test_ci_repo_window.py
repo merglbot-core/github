@@ -1,10 +1,11 @@
 """Exercise bounded switch activation, restart and fail-safe cleanup."""
 import copy
 import datetime as dt
+import os
 import pathlib
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts/ci-pilot'))
 import repo_window as window
@@ -109,6 +110,16 @@ class WindowTests(unittest.TestCase):
         with self.assertRaises(Gap):
             window.write_switch(self.gh, 'someone/else', True)
         self.assertFalse(self.gh.writes)
+
+    def test_every_write_names_its_issue_and_not_an_inherited_one(self):
+        gh = MagicMock()
+        with patch.dict(os.environ, {'CODEX_GUARD_REASON': 'other/repository#7'}):
+            window.write_switch(gh, window.REPOS[0], True)
+            window.write_switch(gh, window.REPOS[0])
+        self.assertEqual(['set', 'delete'], [call.args[0][4] for call in gh.command.call_args_list])
+        for call in gh.command.call_args_list:
+            self.assertEqual('1', call.kwargs['env']['CODEX_GUARD_ALLOW_GITHUB_MUTATION'])
+            self.assertEqual('merglbot-core/github#782', call.kwargs['env']['CODEX_GUARD_REASON'])
 
     def test_readonly_does_not_activate(self):
         self.assertEqual('readonly', self.tick({'start_window': True}, apply=False)['status'])
